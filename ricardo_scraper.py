@@ -83,6 +83,7 @@ from typing import Any
 
 from camoufox.sync_api import Camoufox
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from pin_camoufox_browser import ensure_pinned_browser
 from ricardo_categories import CATEGORIES
@@ -93,7 +94,7 @@ from ricardo_categories import CATEGORIES
 # The category filter only needs each id's slug and parent, indexed here.
 _CATEGORY_PARENTS: dict[int, tuple[str, int | None]] = {c["id"]: (c["slug"], c["parent_id"]) for c in CATEGORIES}
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 DEFAULT_LOCALE = "de"
 BASE_URL = "https://www.ricardo.ch"
@@ -140,6 +141,13 @@ SEARCH_SUMMARY_JS = """
 """
 
 
+def _short_error(exc: Exception) -> str:
+    """First line of an exception's message -- Playwright appends a multi-line
+    call log ("Page.goto: NS_ERROR_UNKNOWN_HOST\nCall log: ...") that's noise
+    in a log line or an output field."""
+    return str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+
+
 class BrowserSession:
     """Wraps one camoufox browser + page for reuse across scrape() calls,
     the direct analog of AutoScout24's requests.Session reuse -- create one
@@ -161,8 +169,39 @@ class BrowserSession:
     # only thing standing between a caller and a challenge page).
     _INTERSTITIAL_TITLES = ("loading", "just a moment", "please wait", "checking your browser", "attention required")
 
-    def goto(self, url: str, *, attempts: int = 4, settle_ms: int = 2000) -> None:
-        """Navigate to url, tolerating Cloudflare's challenge redirect.
+    # Firefox network error codes (as they appear in Playwright's Page.goto
+    # error message) that mean the connection itself hiccupped -- a DNS lookup
+    # failing for a moment (VPN reconnect, Wi-Fi switch, wake from sleep), a
+    # dropped or refused connection -- rather than anything being wrong with
+    # the page. A navigation timeout counts too. Seen live:
+    # "Page.goto: NS_ERROR_UNKNOWN_HOST" partway through a detail phase.
+    _TRANSIENT_NETWORK_ERRORS = (
+        "NS_ERROR_UNKNOWN_HOST",
+        "NS_ERROR_NET_RESET",
+        "NS_ERROR_NET_INTERRUPT",
+        "NS_ERROR_NET_TIMEOUT",
+        "NS_ERROR_NET_PARTIAL_TRANSFER",
+        "NS_ERROR_CONNECTION_REFUSED",
+        "NS_ERROR_OFFLINE",
+    )
+
+    @classmethod
+    def _is_transient_network_error(cls, exc: PlaywrightError) -> bool:
+        return isinstance(exc, PlaywrightTimeoutError) or any(
+            code in str(exc) for code in cls._TRANSIENT_NETWORK_ERRORS
+        )
+
+    def goto(
+        self,
+        url: str,
+        *,
+        attempts: int = 4,
+        settle_ms: int = 2000,
+        network_retries: int = 3,
+        network_retry_ms: int = 2000,
+    ) -> None:
+        """Navigate to url, tolerating Cloudflare's challenge redirect and
+        short network outages.
 
         Cloudflare occasionally kicks off a second (challenge-solving)
         navigation while the first is still in flight (surfaced by
@@ -172,13 +211,32 @@ class BrowserSession:
         "Loading...", "Just a moment..."). Both are transient, so poll the
         page title past any known interstitial before treating the page as
         ready.
+
+        A transient network error (see _TRANSIENT_NETWORK_ERRORS) is retried
+        up to `network_retries` times, `network_retry_ms` apart, before it's
+        raised -- so a DNS blip doesn't cost a whole scrape.
         """
-        for attempt in range(attempts):
+        network_failures = 0
+        attempt = 0
+        while attempt < attempts:
             try:
                 self.page.goto(url, timeout=60000)
             except PlaywrightError as exc:
                 if attempt < attempts - 1 and "interrupted by another navigation" in str(exc):
+                    attempt += 1
                     self.page.wait_for_timeout(settle_ms)
+                    continue
+                if network_failures < network_retries and self._is_transient_network_error(exc):
+                    network_failures += 1
+                    logger.warning(
+                        "  network error loading %s (%s) -- retry %d/%d in %.0fs",
+                        url,
+                        _short_error(exc),
+                        network_failures,
+                        network_retries,
+                        network_retry_ms / 1000,
+                    )
+                    self.page.wait_for_timeout(network_retry_ms)
                     continue
                 raise
 
@@ -187,7 +245,9 @@ class BrowserSession:
                 title = self.page.title().lower()
                 if not any(title.startswith(t) for t in self._INTERSTITIAL_TITLES):
                     return
-        return  # pragma: no cover - all attempts exhausted; page is handed back as-is rather than raising
+            attempt += 1
+        # All attempts stuck on the interstitial: hand the page back as-is rather
+        # than raising -- extract_product_jsonld()'s retry loop is the next line of defense.
 
     def evaluate(self, js: str) -> Any:
         return self.page.evaluate(js)
@@ -441,18 +501,29 @@ def visit_all_listings(
     just with the location/rating/delivery/Q&A fields left as their
     defaults (None/empty), since that data is supplementary to the core
     JSON-LD record.
+
+    A listing whose page can't be loaded at all -- a browser error that
+    BrowserSession.goto()'s own network retries didn't get past -- doesn't
+    abort the run: it's kept as its search-summary record plus an `error`
+    field holding the reason (e.g. "Page.goto: NS_ERROR_UNKNOWN_HOST"), and
+    the next listing is tried.
     """
     visited = []
     total = len(listings)
     for i, item in enumerate(listings, 1):
-        session.goto(item["url"])
-        product = extract_product_jsonld(session)
-        if product is None:
-            logger.warning("  no product data found for %s -- skipping", item["url"])
+        try:
+            session.goto(item["url"])
+            product = extract_product_jsonld(session)
+            next_data = extract_next_data(session) if product is not None else None
+        except PlaywrightError as exc:
+            error = _short_error(exc)
+            logger.warning("  could not load %s (%s) -- keeping it with an 'error' field", item["url"], error)
+            visited.append({**item, "error": error})
         else:
-            next_data = extract_next_data(session)
-            extra = _extract_extra_fields(next_data)
-            visited.append(_listing_from_product(product, item["url"], extra))
+            if product is None:
+                logger.warning("  no product data found for %s -- skipping", item["url"])
+            else:
+                visited.append(_listing_from_product(product, item["url"], _extract_extra_fields(next_data)))
         if verbose and (i % 10 == 0 or i == total):
             logger.info("  visited %d/%d listings", i, total)
         if i < total:
@@ -673,10 +744,19 @@ def scrape(
             if verbose:
                 logger.info("Visiting each of %d listings for full details ...", len(listings))
             listings = visit_all_listings(session, listings, delay=delay, verbose=verbose)
+            failed = sum(1 for item in listings if item.get("error"))
+            if failed:
+                logger.warning("  %d/%d listings could not be loaded -- see their 'error' field", failed, len(listings))
 
             if category is not None:
                 before = len(listings)
-                listings = [item for item in listings if _category_matches(item.get("categories", []), category)]
+                # A listing that failed to load has no categories to check, so
+                # it's kept rather than silently dropped along with its error.
+                listings = [
+                    item
+                    for item in listings
+                    if item.get("error") or _category_matches(item.get("categories", []), category)
+                ]
                 if verbose:
                     logger.info("  category filter: %d/%d listings kept", len(listings), before)
     finally:

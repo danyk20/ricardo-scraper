@@ -132,6 +132,29 @@ def test_visit_all_listings_skips_listings_with_no_product_data(fake_session_fac
     assert [item["id"] for item in visited] == ["1"]
 
 
+def test_visit_all_listings_keeps_a_listing_that_fails_to_load_with_an_error_and_moves_on(
+    fake_session_factory, summary_item_factory, no_sleep, caplog
+):
+    from playwright.sync_api import Error as PlaywrightError
+
+    broken = summary_item_factory(listing_id="1")
+    broken["url"] = "https://www.ricardo.ch/de/a/broken-1/"
+    good = summary_item_factory(listing_id="2")
+    good["url"] = "https://www.ricardo.ch/de/a/good-2/"
+    session = fake_session_factory(
+        detail_responses={good["url"]: _minimal_jsonld("2")},
+        goto_errors={broken["url"]: PlaywrightError("Page.goto: NS_ERROR_UNKNOWN_HOST\nCall log:\n  - navigating")},
+    )
+
+    visited = visit_all_listings(session, [broken, good], verbose=False)
+
+    assert [item["id"] for item in visited] == ["1", "2"]
+    assert visited[0] == {**broken, "error": "Page.goto: NS_ERROR_UNKNOWN_HOST"}
+    assert "error" not in visited[1]
+    assert session.goto_log == [broken["url"], good["url"]]  # the run carried on
+    assert "could not load https://www.ricardo.ch/de/a/broken-1/" in caplog.text
+
+
 def _minimal_jsonld(listing_id):
     import json
 

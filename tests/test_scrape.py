@@ -136,3 +136,36 @@ def test_scrape_owns_and_closes_a_session_it_creates(monkeypatch, fake_session_f
     scrape("laptop", detail=False, verbose=False)
 
     assert fake.closed is True
+
+
+def test_scrape_reports_listings_that_failed_to_load_in_the_json(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep, tmp_path, caplog
+):
+    import json
+
+    from playwright.sync_api import Error as PlaywrightError
+
+    good = summary_item_factory(listing_id="1", slug="a")
+    broken = summary_item_factory(listing_id="2", slug="b")
+    other_category = summary_item_factory(listing_id="3", slug="c")
+    session = fake_session_factory(
+        search_responses={_url("laptop", 1): [good, broken, other_category]},
+        detail_responses={
+            f"{BASE_URL}/de/a/a-1/": product_jsonld_factory(listing_id="1", categories=["notebooks-39272", "de"]),
+            f"{BASE_URL}/de/a/c-3/": product_jsonld_factory(listing_id="3", categories=["phones-12345", "de"]),
+        },
+        goto_errors={f"{BASE_URL}/de/a/b-2/": PlaywrightError("Page.goto: NS_ERROR_UNKNOWN_HOST")},
+    )
+
+    result = scrape("laptop", category="39272", verbose=False, session=session)
+
+    # The failed listing has no categories to filter on, so it's kept (with its error), not silently dropped.
+    assert [item["id"] for item in result.listings] == ["1", "2"]
+    assert result.listings[1]["error"] == "Page.goto: NS_ERROR_UNKNOWN_HOST"
+    assert result.listings[1]["url"] == f"{BASE_URL}/de/a/b-2/"
+    assert "1/3 listings could not be loaded" in caplog.text
+
+    result.to_json(str(tmp_path / "out.json"))
+    saved = json.loads((tmp_path / "out.json").read_text())
+    assert [item.get("error") for item in saved] == [None, "Page.goto: NS_ERROR_UNKNOWN_HOST"]
+    assert {row["id"]: row.get("error") for row in result.rows}["2"] == "Page.goto: NS_ERROR_UNKNOWN_HOST"

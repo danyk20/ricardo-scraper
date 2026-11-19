@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-11-19
+
+### Fixed
+
+- A short network outage no longer fails the whole scrape. Seen live: a
+  momentary DNS failure (`Page.goto: NS_ERROR_UNKNOWN_HOST`) on one listing
+  page aborted `scrape()` and threw away every listing already fetched.
+  `BrowserSession.goto()` now retries transient network errors (DNS
+  failure, dropped/refused connection, navigation timeout) up to 3 times,
+  2 seconds apart. A listing that still can't be loaded in the detail phase
+  is kept with an `error` field holding the reason, and the run moves on to
+  the next listing. Such listings are kept by the category filter too, so a
+  failure is never silently dropped.
+
 ## [0.2.3] - 2026-10-05
 
 ### Added

@@ -110,6 +110,26 @@ If you hit persistent challenges, wait a few minutes before retrying —
 repeated rapid attempts from the same IP appear to raise Cloudflare's risk
 score, and a cooldown reliably clears it.
 
+### Network errors
+
+A short network outage partway through a run (DNS failing for a moment
+after a VPN reconnect, Wi-Fi switch or wake from sleep — observed live as
+`Page.goto: NS_ERROR_UNKNOWN_HOST`) no longer costs the whole scrape:
+
+- **Retries.** `BrowserSession.goto()` retries a transient network error
+  (DNS failure, dropped/refused connection, navigation timeout) **up to 3
+  times, 2 seconds apart** (`network_retries`/`network_retry_ms`), logging
+  a warning for each retry.
+- **Then move on.** If a listing's page still can't be loaded in the detail
+  phase, it's kept in the results as its summary record (`id`, `title`,
+  `url`, `price`, `image`) plus an **`error`** field holding the reason,
+  e.g. `"Page.goto: NS_ERROR_UNKNOWN_HOST"`, and the next listing is tried.
+  It survives the category filter (it has no categories to check), so a
+  failure is never silently dropped. `scrape()` logs a warning with the
+  number of failed listings at the end of the detail phase.
+- **Search phase.** A search page that still fails after the retries
+  raises, as before — without the search there's nothing to return.
+
 ## Locale
 
 Every function and the CLI accept a `locale` (default `"de"`), matching
@@ -238,6 +258,15 @@ depends on whether detail mode ran (see [Detail mode](#detail-mode)):
 | `delivery_options` | `list[object]` | One entry per shipping/pickup option: `{"id": string, "price": number, "cumulative": bool}` — `price` in CHF (converted from the raw Rappen/cents value), `id` e.g. `"parcel_b_2kg"`/`"get_by_buyer"` |
 | `questions_and_answers` | `list[object]` | One entry per public Q&A thread on the listing: `{"question": string, "question_date": string, "answer": string \| null, "answer_date": string \| null}` — `answer`/`answer_date` are `null` for an unanswered question |
 
+**Failed listings** (detail mode only): a listing whose page couldn't be
+loaded even after retries keeps the summary shape above plus:
+
+| Field | Type | Description |
+|---|---|---|
+| `error` | `string` | Why it failed, e.g. `"Page.goto: NS_ERROR_UNKNOWN_HOST"` — only present on failed listings. See [Network errors](#network-errors) |
+
+Check `item.get("error")` before using a detail-mode record's other fields.
+
 Location/seller-rating/delivery/Q&A come from a different source than the
 rest of the detail shape (the page's `#__NEXT_DATA__` blob, not the JSON-LD
 block — see [How it works](#how-it-works)) and degrade independently: a
@@ -277,11 +306,9 @@ Unit tests mock the browser layer entirely via `FakeBrowserSession`
 (implements the same `goto()`/`evaluate()` interface `BrowserSession`
 does, returning canned search/detail payloads instead of driving a real
 browser), gated at 100% coverage of `ricardo_scraper.py`
-(`--cov-fail-under=95` in `pyproject.toml`; the two lines excluded via
-`# pragma: no cover` are a defensive "all retries exhausted" fallback in
-the Cloudflare-retry loop, and the `if __name__ == "__main__":` guard
-itself, exercised for real by the e2e suite's CLI subprocess tests
-instead).
+(`--cov-fail-under=95` in `pyproject.toml`; the one line excluded via
+`# pragma: no cover` is the `if __name__ == "__main__":` guard itself,
+exercised for real by the e2e suite's CLI subprocess tests instead).
 
 E2E tests make real calls against ricardo.ch through a real camoufox
 browser. A small `max_results` (rather than a small-inventory query, the

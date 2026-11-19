@@ -40,13 +40,18 @@ class FakeBrowserSession:
     `#__NEXT_DATA__` JSON string (or None), for the location/seller-rating/
     delivery-options/Q&A fields that live there instead of the JSON-LD block.
 
+    `goto_errors`: dict mapping an exact URL to the exception its navigation
+    raises (every time -- i.e. after BrowserSession.goto()'s own retries
+    would already have given up), to simulate a page that can't be loaded.
+
     `.evaluate()` routes between the three based on which JS snippet is
     being evaluated (the only shapes ricardo_scraper.py ever asks for),
     since there's no separate URL-vs-URL distinction visible to a mocked
     `evaluate()` call the way there is for a mocked HTTP request.
     """
 
-    def __init__(self, search_responses=None, detail_responses=None, next_data_responses=None):
+    def __init__(self, search_responses=None, detail_responses=None, next_data_responses=None, goto_errors=None):
+        self.goto_errors = goto_errors or {}
         self.search_responses = search_responses or {}
         self.detail_responses = detail_responses or {}
         self.next_data_responses = next_data_responses or {}
@@ -58,6 +63,8 @@ class FakeBrowserSession:
     def goto(self, url, **_kwargs):
         self.current_url = url
         self.goto_log.append(url)
+        if url in self.goto_errors:
+            raise self.goto_errors[url]
 
     def evaluate(self, js):
         if "regular-results" in js:
