@@ -49,7 +49,7 @@ pipenv run pytest -m e2e --no-cov
 - Keep the change minimal and focused; this is a small utility by design
   (see the README's [Notes](README.md#notes) section for what's
   intentionally out of scope, e.g. real server-side price/category
-  filtering, concurrency, a database layer).
+  filtering, more browsers than one per CPU core, a database layer).
 - `docs/CATEGORIES.md`, `docs/categories.json` and `ricardo_categories.py`
   are generated — don't edit them by hand; rerun
   `pipenv run python update_categories.py` instead.

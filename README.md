@@ -49,7 +49,7 @@ Prints progress, then writes `laptop.csv` and `laptop.json` in the current direc
 | `--no-detail` | Skip visiting each listing's own page; keep only summary fields |
 | `--price-from` / `--price-to` | Filter by price in CHF, client-side (inclusive, either end optional) |
 | `--max-results` | Cap on how many listings to collect |
-| `--delay` | Seconds between requests (default `1.5`) — raise this if you get rate-limited |
+| `--delay` | Seconds between requests, per browser (default `1.5`) — raise this if you get rate-limited. Each of the one-per-core browsers waits this long between its own pages |
 | `--show-browser` | Show the browser window instead of running fully headless (default: no window) |
 | `-v` / `--verbose` | Also show debug-level detail |
 | `-q` / `--quiet` | Suppress progress output; only warnings/errors (mutually exclusive with `-v`) |
@@ -110,7 +110,7 @@ Unit tests mock the browser layer entirely (via `FakeBrowserSession`) and cover 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup and pre-PR checks.
 
-Be a reasonable citizen: the default delay between requests, and reusing one browser session for a whole scrape run, are both intentional — this renders real pages through a real browser, not a lightweight API call. Don't crank up concurrency.
+Be a reasonable citizen: the delay between requests is intentional, and this renders real pages through real browsers, not a lightweight API call. A scrape runs one Firefox per CPU core, which means more memory use, more load on ricardo.ch, and a higher chance of a Cloudflare block. If that is too much for your use, raise `--delay` (it applies per browser).
 
 ## License
 

@@ -5,6 +5,37 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `scrape()` runs one Firefox per CPU core (`os.cpu_count()`) instead of one,
+  so search and detail finish in a fraction of the time. Output is the same
+  as before: same listings, same content, same order. Each browser is a
+  separate process, so a scrape uses more memory, puts more load on
+  ricardo.ch, and is more likely to hit a Cloudflare block. `delay` now
+  applies per browser.
+- A listing that fails to load, or has no product data, gets one more try at
+  the end of the detail phase. Under load, a page could fail once on a busy
+  browser ("Execution context was destroyed", missing product data).
+
+### Added
+
+- `search_listings()` and `visit_all_listings()` take an optional `pool`
+  argument to reuse one browser pool across phases. `BrowserSession` has a
+  `headless` attribute, which the extra browsers match.
+
+### Fixed
+
+- Location, seller rating, delivery options, attributes, questions & answers
+  and the `article_*` fields are filled in again. ricardo.ch dropped the
+  `#__NEXT_DATA__` blob they were read from, which left them silently empty
+  and cost 3 s of pointless retries per listing. They're now read from the
+  `__next_f` script stream that replaced it, and a listing without either
+  logs a warning.
+- A search page that comes back blank while later pages have results is
+  fetched again instead of being taken for the end of the results.
+
 ## [0.2.4] - 2026-11-19
 
 ### Fixed

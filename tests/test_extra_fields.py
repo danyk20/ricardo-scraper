@@ -1,6 +1,6 @@
 import json
 
-from ricardo_scraper import _extract_extra_fields, extract_next_data
+from ricardo_scraper import _extract_extra_fields, _parse_flight_stream, extract_next_data
 
 DETAIL_URL = "https://www.ricardo.ch/de/a/test-laptop-1234567890/"
 
@@ -197,3 +197,66 @@ def test_extract_extra_fields_missing_dehydrated_state_degrades_gracefully():
 
     assert extra["location_city"] == "Bern"
     assert extra["questions_and_answers"] == []
+
+
+def _flight_stream(props, text_rows=()):
+    """A flight stream in the shape seen live: text rows (id:T<hex byte length>,text)
+    with no separator after them, then a component row holding the props."""
+    rows = "".join(f"{row_id}:T{len(text.encode()):x},{text}" for row_id, text in text_rows)
+    component = json.dumps(["$", "$L36", None, props], ensure_ascii=False, separators=(",", ":"))
+    return f'1:"$Sreact.fragment"\n{rows}a:{component}\n'
+
+
+def test_extract_next_data_reads_the_flight_stream(fake_session_factory, next_data_factory):
+    page_props = json.loads(next_data_factory(location_city="Zürich"))["props"]["pageProps"]
+    session = fake_session_factory(next_data_responses={DETAIL_URL: _flight_stream(page_props)})
+    session.goto(DETAIL_URL)
+
+    data = extract_next_data(session, attempts=1)
+
+    assert data == {"props": {"pageProps": page_props}}
+    extra = _extract_extra_fields(data)
+    assert extra["location_city"] == "Zürich"
+    assert extra["questions_and_answers"][0]["question"] == "Does it still work?"
+
+
+def test_flight_references_are_resolved(fake_session_factory):
+    text = "<p>Schönes Velo – 5€</p>"
+    article = {
+        "offer": {"city": "Bern", "note": "$undefined"},
+        "deliveryOptions": [{"id": "parcel"}],
+        "html": "$37",
+        "money": "$$5",
+        "date": "$D2026-12-01T00:00:00.000Z",
+        "delivery": "$a:3:props:article:deliveryOptions:0",
+        "bad_path": "$a:3:props:article:deliveryOptions:9",
+        "missing_row": "$99",
+        "other": "$Lsomething",
+    }
+    stream = _flight_stream({"article": article}, text_rows=[("37", text)])
+    session = fake_session_factory(next_data_responses={DETAIL_URL: stream})
+    session.goto(DETAIL_URL)
+
+    resolved = extract_next_data(session, attempts=1)["props"]["pageProps"]["article"]
+
+    assert resolved == {
+        "offer": {"city": "Bern", "note": None},
+        "deliveryOptions": [{"id": "parcel"}],
+        "html": text,
+        "money": "$5",
+        "date": "2026-12-01T00:00:00.000Z",
+        "delivery": {"id": "parcel"},
+        "bad_path": "$a:3:props:article:deliveryOptions:9",
+        "missing_row": "$99",
+        "other": "$Lsomething",
+    }
+
+
+def test_truncated_flight_stream_returns_none(fake_session_factory):
+    session = fake_session_factory(next_data_responses={DETAIL_URL: '1:"x"\na:["$",{"article":{"offer":'})
+    session.goto(DETAIL_URL)
+    assert extract_next_data(session, attempts=1) is None
+
+
+def test_flight_text_row_declared_longer_than_the_stream_does_not_raise():
+    assert _parse_flight_stream('37:Tfff,short{"article":{"html":"$37"}}')["props"]["pageProps"]["article"]["html"]
