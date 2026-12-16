@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-16
+
+### Fixed
+
+- Repeated scrapes no longer stall. 0.3.0 ran one browser per CPU core, and
+  Cloudflare challenged each of them (HTTP 403/429), which cost up to 105 s
+  per page with nothing logged. The default is now 1 browser
+  (`DEFAULT_WORKERS`). In five back-to-back searches of 5 listings, 1 browser
+  was faster overall than 2 (185 s against 197 s) and never stalled.
+- A Cloudflare block is no longer mistaken for an empty search or a listing
+  without product data. A challenge that hasn't cleared after 60 s raises
+  `BlockedError` (a `playwright.sync_api.Error`), or sets the listing's
+  `error`. Blocked listings aren't retried, and the scrape stops trying after
+  2 blocked pages in a row.
+
+### Added
+
+- `workers` argument and `--workers` flag: how many browsers to use.
+- `timeout` argument and `--timeout` flag: an overall time limit that keeps
+  what was collected so far.
+- `ScrapeResult.incomplete`: why a scrape stopped early, or `None`.
+- Log messages when a Cloudflare challenge appears, clears, or is given up on.
+
 ## [0.3.0] - 2026-12-16
 
 ### Changed

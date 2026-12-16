@@ -92,10 +92,10 @@ than left for a caller to discover:
 - **Challenge-redirect races.** Cloudflare occasionally kicks off a second
   (challenge-solving) navigation while the first is still in flight, and/or
   the challenge is still resolving after a navigation call returns, leaving
-  the page on an interstitial state for a few seconds (observed titles:
-  `"Loading..."`, `"Just a moment..."`). `BrowserSession.goto()` retries
-  through the first and polls the page title past any known interstitial
-  before treating a page as ready.
+  the page on an interstitial state (observed titles: `"Loading..."`,
+  `"Just a moment..."`, `"Ricardo Captcha"`). `BrowserSession.goto()`
+  retries through the first and polls the page title past any known
+  interstitial before treating a page as ready.
 - **A pinned, verified browser build.** camoufox's own installer
   (`camoufox fetch`) resolves "latest" using a version-support check that
   happens to skip every current browser release and fall back to a
@@ -109,6 +109,28 @@ than left for a caller to discover:
 If you hit persistent challenges, wait a few minutes before retrying —
 repeated rapid attempts from the same IP appear to raise Cloudflare's risk
 score, and a cooldown reliably clears it.
+
+### Challenges, blocks and the time limit
+
+- **Challenges are logged:** a warning when one appears (with the HTTP
+  status) and a line when it clears. While one browser is challenged, the
+  others take no new pages.
+- **A block is an error.** A challenge that hasn't cleared after 60 s
+  (`goto()`'s `challenge_timeout`) raises `BlockedError`, a subclass of
+  `playwright.sync_api.Error`. On the first search page it reaches the
+  caller, so a block never looks like a search with no results. On a
+  listing it goes into the `error` field.
+- **Then back off.** After a block the scrape continues with one browser,
+  and after 2 blocked pages in a row the remaining pages aren't tried, so a
+  fully blocked scrape ends after roughly 2 minutes. Blocked listings aren't
+  retried.
+- **`timeout`** (`--timeout`) limits the whole call in seconds, not counting
+  browser start-up and shutdown. Listings not reached keep their summary
+  fields plus an `error` starting with `"time limit reached"`. The limit
+  can't interrupt the calling thread's own browser if that browser stops
+  responding altogether.
+- **`ScrapeResult.incomplete`** says why a scrape stopped early or had
+  blocked pages. It's `None` for a complete one.
 
 ### Network errors
 
@@ -132,13 +154,18 @@ after a VPN reconnect, Wi-Fi switch or wake from sleep — observed live as
 
 ### Browser workers
 
-`scrape()` runs one browser per CPU core (`os.cpu_count()`, or 1 if that is
-unknown). There is no parameter or flag for the count. The calling thread
-uses its own session, and each extra browser is a separate Firefox process
-on its own helper thread, opened and closed by the call. Playwright's sync
-API is bound to the thread that created it, so a browser is never shared
-between threads. A scrape with fewer pages or listings than cores starts
-fewer browsers.
+`scrape()` uses `workers` browsers (`--workers` on the CLI, default
+`DEFAULT_WORKERS`). The calling thread uses its own session, and each extra
+browser is a separate Firefox process on its own helper thread, opened and
+closed by the call. Playwright's sync API is bound to the thread that
+created it, so a browser is never shared between threads. A scrape with
+fewer pages or listings than workers starts fewer browsers.
+
+**More browsers can be slower.** Cloudflare challenges a new browser on one
+of its first pages, and a burst of them gets HTTP 429 as well. 0.3.0 ran one
+browser per CPU core and could spend minutes waiting on challenges for 5
+listings. Try a higher number only for large scrapes, and watch the log for
+challenge warnings.
 
 - **Search** fetches page 1 alone, then consecutive pages in waves of one
   per browser, and processes them strictly in page order. Pages after the
@@ -148,13 +175,13 @@ fewer browsers.
   content, same order. The one exception is a listing that fails the first
   time (see below).
 - **`delay` is per browser.** Each browser waits `delay` seconds between its
-  own pages, so the combined request rate is roughly the core count times
-  higher than before. Raise `delay` to slow the whole run down.
-- **Cost.** Each browser is a Firefox process, so memory use grows with the
-  core count. More simultaneous requests also mean more load on ricardo.ch
+  own pages, so the combined request rate grows with `workers`. Raise `delay` to slow the whole run down.
+- **Cost.** Each browser is a Firefox process, so memory use grows with
+  `workers`. More simultaneous requests also mean more load on ricardo.ch
   and a higher chance of a Cloudflare block (see [Cloudflare](#cloudflare)).
 - **Retry.** After the first detail pass, every listing that failed to load
-  or had no product data gets one more try, run in the same pool. A listing
+  or had no product data gets one more try, run in the same pool, unless
+  Cloudflare blocked it or the time limit ran out. A listing
   that still fails is kept with its `error` field, as above. A listing with
   no product data on both tries is skipped.
 
@@ -193,13 +220,16 @@ def scrape(
     verbose: bool = True,  # emit progress via the "ricardo_scraper" logger
     headless: bool = True,  # no window at all by default -- see Cloudflare section
     session: BrowserSession | None = None,  # reuse a browser session across calls if given
+    workers: int = DEFAULT_WORKERS,  # number of browsers (see Browser workers)
+    timeout: float | None = None,  # overall limit in seconds; keeps what was collected
 ) -> ScrapeResult: ...
 ```
 
 Raises `ValueError` immediately (before launching a browser) if `price_from
-> price_to`, or if `category` is given with `detail=False`. Raises
-`playwright.sync_api.Error` if Cloudflare's challenge never clears for a
-required page after retrying, or on other navigation failures — the
+> price_to`, or if `category` is given with `detail=False`, or if `workers` or
+`timeout` is out of range. Raises `BlockedError` (a
+`playwright.sync_api.Error`) if Cloudflare's challenge never clears on the
+first search page, and `playwright.sync_api.Error` on other navigation failures — the
 direct analog of `requests.RequestException` in AutoScout24's interface,
 for a browser-driven transport instead of an HTTP one.
 
@@ -250,6 +280,7 @@ class ScrapeResult:
     total_elements: int  # number of unique listings found by the search phase
     listings: list[dict]  # raw per-listing records -- see "Data structure" below
     rows: list[dict]  # flattened dicts, one per listing, CSV-ready, sorted by price ascending
+    incomplete: str | None  # why the scrape stopped early (block, time limit), or None
 
     def to_csv(self, path: str) -> None: ...  # writes self.rows
     def to_json(self, path: str) -> None: ...  # writes self.listings
@@ -350,9 +381,8 @@ browser), gated at 100% coverage of `ricardo_scraper.py`
 `# pragma: no cover` is the `if __name__ == "__main__":` guard itself,
 exercised for real by the e2e suite's CLI subprocess tests instead).
 The browser pool (see [Browser workers](#browser-workers)) is tested in
-`tests/test_parallel.py` with real threads and fake browsers: the unit
-suite runs one browser by default (`tests/conftest.py`), and that file
-overrides it to four. Every wait there has a timeout, so a bug fails a test
+`tests/test_parallel.py` with real threads and fake browsers, and
+challenges, blocks and the time limit in `tests/test_blocking.py`. Every wait there has a timeout, so a bug fails a test
 rather than hanging it.
 
 E2E tests make real calls against ricardo.ch through a real camoufox

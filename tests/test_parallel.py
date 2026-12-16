@@ -13,7 +13,7 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 
 import ricardo_scraper as scraper
-from ricardo_scraper import BASE_URL, _BrowserPool, _worker_count, scrape, search_listings, visit_all_listings
+from ricardo_scraper import BASE_URL, _BrowserPool, scrape, search_listings, visit_all_listings
 
 TIMEOUT = 5  # seconds; any wait that could block forever gets this
 CRASH = "Target page, context or browser has been closed"
@@ -22,8 +22,8 @@ NET_RESET = "Page.goto: NS_ERROR_NET_RESET"
 
 @pytest.fixture(autouse=True)
 def four_browser_workers(monkeypatch):
-    """Overrides conftest's one-worker default for this module."""
-    monkeypatch.setattr(scraper, "_worker_count", lambda: 4)
+    """Pools in this module use four browsers; scrape() calls pass workers= themselves."""
+    monkeypatch.setattr(scraper, "DEFAULT_WORKERS", 4)
 
 
 @pytest.fixture(autouse=True)
@@ -104,20 +104,6 @@ def _flaky_class(base, url, failures):
 
 
 # --- worker count and pool basics -------------------------------------------------
-
-
-def test_worker_count_is_one_per_cpu_core(monkeypatch):
-    monkeypatch.setattr(scraper.os, "cpu_count", lambda: 6)
-    assert _worker_count() == 6
-
-
-def test_worker_count_falls_back_to_one_when_the_cpu_count_is_unknown(monkeypatch):
-    monkeypatch.setattr(scraper.os, "cpu_count", lambda: None)
-    assert _worker_count() == 1
-
-
-def test_pool_takes_its_size_from_the_worker_count():
-    assert _BrowserPool(_Session(), delay=0).workers == 4
 
 
 def test_items_run_on_several_threads_at_once_and_each_browser_stays_on_its_thread(helpers):
@@ -296,7 +282,7 @@ def test_a_worker_woken_from_its_delay_by_close_takes_no_more_work(monkeypatch):
 
 
 def test_the_delay_applies_between_pages_of_one_browser(monkeypatch):
-    monkeypatch.setattr(scraper, "_worker_count", lambda: 1)
+    monkeypatch.setattr(scraper, "DEFAULT_WORKERS", 1)
     slept = []
     monkeypatch.setattr(scraper.time, "sleep", slept.append)
     pool = _BrowserPool(_Session(), delay=2.0)
@@ -463,11 +449,10 @@ def test_scrape_gives_the_same_listings_with_four_browsers_as_with_one(
     monkeypatch, pooled_browsers, summary_item_factory, product_jsonld_factory
 ):
     caller, helpers = pooled_browsers(**_scrape_responses(summary_item_factory, product_jsonld_factory))
-    parallel = scrape("laptop", verbose=False, session=caller)
+    parallel = scrape("laptop", verbose=False, session=caller, workers=4)
 
-    monkeypatch.setattr(scraper, "_worker_count", lambda: 1)
     caller, _ = pooled_browsers(**_scrape_responses(summary_item_factory, product_jsonld_factory))
-    sequential = scrape("laptop", verbose=False, session=caller)
+    sequential = scrape("laptop", verbose=False, session=caller, workers=1)
 
     assert helpers  # the four-browser run really used more than one browser
     # Listings 4 and 8 have no product data, so both runs skip them.
@@ -481,7 +466,7 @@ def test_scrape_closes_the_browsers_it_opened_and_leaves_the_callers_open(
 ):
     caller, helpers = pooled_browsers(**_scrape_responses(summary_item_factory, product_jsonld_factory))
 
-    scrape("laptop", verbose=False, session=caller)
+    scrape("laptop", verbose=False, session=caller, workers=4)
 
     assert helpers and all(helper.closed for helper in helpers)
     assert caller.closed is False

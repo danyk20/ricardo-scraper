@@ -2,7 +2,7 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 
 import ricardo_scraper as scraper
-from ricardo_scraper import ScrapeResult, _slugify, build_arg_parser, main, run_cli
+from ricardo_scraper import DEFAULT_WORKERS, ScrapeResult, _slugify, build_arg_parser, main, run_cli
 
 
 def test_arg_parser_requires_query():
@@ -27,6 +27,8 @@ def test_arg_parser_defaults():
     assert args.category is None
     assert args.no_detail is False
     assert args.delay == 1.5
+    assert args.workers == DEFAULT_WORKERS
+    assert args.timeout is None
     assert args.price_from is None
     assert args.price_to is None
 
@@ -57,6 +59,10 @@ def test_arg_parser_all_flags_parse():
             "--no-detail",
             "--delay",
             "2.5",
+            "--workers",
+            "3",
+            "--timeout",
+            "90",
             "--max-results",
             "10",
             "--price-from",
@@ -72,6 +78,8 @@ def test_arg_parser_all_flags_parse():
     assert args.out == "myout"
     assert args.no_detail is True
     assert args.delay == 2.5
+    assert args.workers == 3
+    assert args.timeout == 90
     assert args.max_results == 10
     assert args.price_from == 10
     assert args.price_to == 500
@@ -169,3 +177,18 @@ def test_run_cli_maps_keyboard_interrupt_to_exit_130(monkeypatch):
 )
 def test_slugify(text, expected):
     assert _slugify(text) == expected
+
+
+def test_main_passes_workers_and_timeout_and_reports_incomplete_results(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake_scrape(_query, **kwargs):
+        seen.update(kwargs)
+        return _fake_result(incomplete="time limit reached")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ricardo_scraper.scrape", fake_scrape)
+
+    assert main(["laptop", "--workers", "2", "--timeout", "30"]) == 0
+    assert (seen["workers"], seen["timeout"]) == (2, 30)
+    assert "Incomplete results: time limit reached" in capsys.readouterr().err
