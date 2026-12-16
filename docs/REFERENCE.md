@@ -189,6 +189,12 @@ challenge warnings.
 - **Output is the same as a single-browser run:** same listings, same
   content, same order. The one exception is a listing that fails the first
   time (see below).
+- **A fresh browser every 100 pages.** After `PAGES_PER_BROWSER` pages (search
+  pages included) a browser is closed, and 1 s later a new one starts with an
+  empty profile: no cookies, storage or cache carry over. Listings scraped so far
+  are kept. Each browser counts its own pages. If the new browser can't start, that
+  page counts as failed and the next page tries again. The restart counts towards
+  `timeout`.
 - **`delay` is per browser.** Each browser waits `delay` seconds between its
   own pages, so the combined request rate grows with `workers`. Raise `delay` to slow the whole run down.
 - **`delay` grows after challenges.** The pause between pages is
@@ -236,7 +242,7 @@ def scrape(
     detail: bool = True,  # visit every listing individually for full fields (slower)
     price_from: float | None = None,  # CHF, inclusive, filtered client-side
     price_to: float | None = None,  # CHF, inclusive, filtered client-side
-    delay: float = 1.5,  # seconds between requests, per browser (see Browser workers)
+    delay: float = 0,  # seconds between requests, per browser (see Browser workers)
     max_results: int | None = None,  # optional cap on listings collected
     verbose: bool = True,  # emit progress via the "ricardo_scraper" logger
     headless: bool = True,  # no window at all by default -- see Cloudflare section
@@ -283,6 +289,10 @@ with BrowserSession() as session:
 # session closes here; a scrape() call that creates its own session (the
 # common case, when session=None) closes it automatically instead.
 ```
+
+The session's browser is still replaced every 100 pages, counted across calls.
+The session object stays valid, but `session.page` is a new page afterwards and
+cookies you set yourself are gone.
 
 The session you pass in is used by the calling thread only. The helper
 browsers a scrape opens for itself are never your session, and they are

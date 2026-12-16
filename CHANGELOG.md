@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-16
+
+### Changed
+
+- The default `delay` is now 0 (was 1.5 s). The pause after Cloudflare challenges
+  is unchanged.
+- A browser is replaced after 100 pages (`PAGES_PER_BROWSER`, search pages
+  included): it's closed, and 1 s later (`RESTART_PAUSE`) a new one starts with an
+  empty profile, so no cookies, storage or cache carry over. Listings scraped so
+  far are kept. This also applies to a `BrowserSession` you pass in: the object
+  stays the same, but its `page` is replaced.
+
+### Added
+
+- `BrowserSession.restart()`: replace the browser with a fresh one now.
+- `BrowserSession.pages`: how many pages the current browser has loaded.
+
 ## [0.4.1] - 2026-12-16
 
 ### Fixed

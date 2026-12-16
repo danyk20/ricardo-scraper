@@ -103,13 +103,17 @@ from ricardo_categories import CATEGORIES
 # The category filter only needs each id's slug and parent, indexed here.
 _CATEGORY_PARENTS: dict[int, tuple[str, int | None]] = {c["id"]: (c["slug"], c["parent_id"]) for c in CATEGORIES}
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 DEFAULT_LOCALE = "de"
 DEFAULT_WORKERS = 1
 """Browsers per scrape. Cloudflare challenges every extra browser on its first
 page and slows down bursts, so more browsers are often slower -- see
 docs/REFERENCE.md, "Browser workers"."""
+PAGES_PER_BROWSER = 100
+"""Pages (search pages and listings) a browser loads before it's replaced by a
+fresh one -- see BrowserSession.restart()."""
+RESTART_PAUSE = 1.0  # seconds between closing a used-up browser and opening the next
 BASE_URL = "https://www.ricardo.ch"
 
 # Library code only ever logs through this logger - it never calls
@@ -180,6 +184,9 @@ class BrowserSession:
     and pass it via scrape(..., session=...) to avoid relaunching a browser
     per call. A scrape() call that creates its own session (the common case)
     closes it when done; a session you pass in yourself is yours to close.
+
+    After PAGES_PER_BROWSER pages the browser is closed and replaced by a
+    fresh one (see restart()), so `page` is a different object afterwards.
     """
 
     def __init__(self, headless: bool = True):
@@ -190,9 +197,36 @@ class BrowserSession:
         self.last_challenge_seconds: float | None = None  # how long the latest goto()'s challenge lasted (None if none)
         self._challenge_started: float | None = None  # time.monotonic() at which the open challenge was declared
         self.deadline: float | None = None  # time.monotonic() at which goto() gives up (scrape()'s timeout)
-        self._camoufox = Camoufox(headless=headless, humanize=True)
-        browser = self._camoufox.__enter__()
-        self.page = browser.new_page()
+        self._camoufox: Camoufox | None = None  # None while no browser is open
+        self._open()
+
+    def _open(self) -> None:
+        """Start a browser with a new, empty profile."""
+        self._camoufox = Camoufox(headless=self.headless, humanize=True)
+        self.page = self._camoufox.__enter__().new_page()
+        self.pages = 0  # pages loaded by this browser; only reset once it's really open
+
+    def restart(self) -> None:
+        """Close the browser, wait RESTART_PAUSE seconds and open a fresh one: new
+        process, new profile, so no cookies, storage or cache carry over. The session
+        object stays the same, and so does everything scraped so far.
+
+        Raises PlaywrightError if the new browser can't be started. The session then
+        has no browser, and the next goto() tries to start one again."""
+        logger.info("  %d pages loaded -- continuing in a fresh browser", self.pages)
+        try:
+            self.close()
+        except Exception as exc:
+            logger.warning("  could not close the used browser cleanly (%s)", _short_error(exc))
+        time.sleep(RESTART_PAUSE)
+        try:
+            self._open()
+        except Exception as exc:
+            try:
+                self.close()
+            except Exception as close_exc:
+                logger.debug("  could not clean up after the failed start (%s)", _short_error(close_exc))
+            raise PlaywrightError(f"could not start a fresh browser: {_short_error(exc)}") from exc
 
     # Titles Cloudflare's interstitial is known to use while its challenge is
     # still resolving. Not exhaustive by construction -- if a future variant
@@ -282,9 +316,16 @@ class BrowserSession:
         up to `network_retries` times, `network_retry_ms` apart, before it's
         raised -- so a DNS blip doesn't cost a whole scrape.
 
+        A browser that has already loaded PAGES_PER_BROWSER pages is replaced by a
+        fresh one first (see restart()).
+
         Raises TimeLimitError once `self.deadline` has passed.
         """
         self.last_challenge_seconds = None
+        if self.pages >= PAGES_PER_BROWSER:
+            self._remaining()  # don't start a browser there's no time left to use
+            self.restart()
+        self.pages += 1
         try:
             self._goto(url, attempts, settle_ms, network_retries, network_retry_ms, challenge_timeout)
         finally:
@@ -411,7 +452,9 @@ class BrowserSession:
         return self.page.evaluate(js)
 
     def close(self) -> None:
-        self._camoufox.__exit__(None, None, None)
+        camoufox, self._camoufox = self._camoufox, None
+        if camoufox is not None:
+            camoufox.__exit__(None, None, None)
 
     def __enter__(self) -> "BrowserSession":
         return self
@@ -680,7 +723,7 @@ def search_listings(
     session: BrowserSession,
     query: str,
     locale: str = DEFAULT_LOCALE,
-    delay: float = 1.5,
+    delay: float = 0,
     verbose: bool = True,
     max_results: int | None = None,
     pool: _BrowserPool | None = None,
@@ -1052,7 +1095,7 @@ def _worth_retrying(outcome: Any) -> bool:
 def visit_all_listings(
     session: BrowserSession,
     listings: list[dict[str, Any]],
-    delay: float = 1.5,
+    delay: float = 0,
     verbose: bool = True,
     pool: _BrowserPool | None = None,
 ) -> list[dict[str, Any]]:
@@ -1259,7 +1302,7 @@ def scrape(
     detail: bool = True,
     price_from: float | None = None,
     price_to: float | None = None,
-    delay: float = 1.5,
+    delay: float = 0,
     max_results: int | None = None,
     verbose: bool = True,
     headless: bool = True,
@@ -1292,6 +1335,7 @@ def scrape(
             (optional) detail visit.
         delay: Seconds to wait between requests, per browser (each of the
             browsers described below waits this long between its own pages).
+            Default 0: no wait.
             A slow Cloudflare challenge (10 s or more) or block makes the pause
             grow for the whole call, up to 8 times as long, until pages load
             cleanly again.
@@ -1301,7 +1345,8 @@ def scrape(
             to the browsers this call creates; a session you pass in keeps
             its own setting.
         session: Optional BrowserSession to reuse (e.g. across repeated
-            calls). A new one is created -- and closed at the end of this
+            calls). Its browser is replaced by a fresh one every
+            PAGES_PER_BROWSER pages, counted across calls. A new one is created -- and closed at the end of this
             call -- if not given.
         workers: How many browsers to use: the session's plus helper browsers
             that this call opens and closes itself. More isn't always faster:
@@ -1455,7 +1500,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip visiting each listing's own page; keep only the summary fields "
         "from search results (faster, fewer fields).",
     )
-    parser.add_argument("--delay", type=float, default=1.5, help="Delay in seconds between requests.")
+    parser.add_argument(
+        "--delay", type=float, default=0, help="Delay in seconds between requests (default: %(default)s)."
+    )
     parser.add_argument(
         "--workers",
         type=int,

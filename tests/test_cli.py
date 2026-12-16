@@ -26,7 +26,7 @@ def test_arg_parser_defaults():
     assert args.locale == "de"
     assert args.category is None
     assert args.no_detail is False
-    assert args.delay == 1.5
+    assert args.delay == 0
     assert args.workers == DEFAULT_WORKERS
     assert args.timeout is None
     assert args.price_from is None

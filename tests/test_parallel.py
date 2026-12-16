@@ -28,7 +28,7 @@ def four_browser_workers(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_delays(no_sleep):
-    """The default 1.5 s delay would make these tests slow. Tests that check the delay patch time.sleep themselves."""
+    """The pause after a challenge would slow these tests down. Tests that check it patch time.sleep themselves."""
 
 
 class _Session:

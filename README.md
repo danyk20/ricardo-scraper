@@ -49,7 +49,7 @@ Prints progress, then writes `laptop.csv` and `laptop.json` in the current direc
 | `--no-detail` | Skip visiting each listing's own page; keep only summary fields |
 | `--price-from` / `--price-to` | Filter by price in CHF, client-side (inclusive, either end optional) |
 | `--max-results` | Cap on how many listings to collect |
-| `--delay` | Seconds between requests, per browser (default `1.5`) — raise this if you get rate-limited. Grows automatically after long or repeated Cloudflare challenges |
+| `--delay` | Seconds between requests, per browser (default `0`) — raise this if you get rate-limited. Grows automatically after long or repeated Cloudflare challenges |
 | `--workers` | How many browsers to use. More can be slower, because Cloudflare challenges each one: see [docs/REFERENCE.md](docs/REFERENCE.md#browser-workers) |
 | `--timeout` | Stop after this many seconds and keep what was collected so far (default: no limit) |
 | `--show-browser` | Show the browser window instead of running fully headless (default: no window) |
@@ -122,7 +122,7 @@ Unit tests mock the browser layer entirely (via `FakeBrowserSession`) and cover 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup and pre-PR checks.
 
-Be a reasonable citizen: the delay between requests is intentional, and this renders real pages through real browsers, not a lightweight API call. Raising `--workers` means more memory use, more load on ricardo.ch, and more Cloudflare challenges, which often makes a scrape slower.
+Be a reasonable citizen: there's no delay between requests by default, so set `--delay` for large scrapes. This renders real pages through real browsers, not a lightweight API call. Raising `--workers` means more memory use, more load on ricardo.ch, and more Cloudflare challenges, which often makes a scrape slower.
 
 ## Lessons learned
 
@@ -132,7 +132,7 @@ What running this against the live site has taught us (measured in December 2026
 - **More browsers can be slower.** Five back-to-back searches of 5 listings took 185 s with 1 browser and 197 s with 2. That's why the default is 1.
 - **Don't wait for the whole page.** The data is in the HTML, so 0.4.0 reads it as soon as that is parsed instead of waiting for every image and script plus 2 s. Alternating old and new code on the same searches, four searches of 5 listings took 71.5 s instead of 132.5 s, and one of 30 listings took 72.8 s instead of 149.4 s, with no more challenges than before.
 - **Reuse the browser.** The same four searches took 57.2 s with one shared `BrowserSession`, which was challenged only on its first search.
-- **Volume still gets you blocked.** About 200 pages in 20 minutes ended in a block. In one run of 200 listings with `delay=0.1`, 71 failed to load with browser errors (`NS_BINDING_ABORTED`, `NS_ERROR_FAILURE`) even after a retry, starting after about 130 pages. The cause isn't known yet, and it isn't known whether the default `delay` avoids it. So split large scrapes into runs of about 100 listings or fewer, and check `result.incomplete`.
+- **Volume still gets you blocked.** About 200 pages in 20 minutes ended in a block. In one run of 200 listings with `delay=0.1`, 71 failed to load with browser errors (`NS_BINDING_ABORTED`, `NS_ERROR_FAILURE`) even after a retry, starting after about 130 pages. The cause isn't known yet, and it isn't known whether a longer `delay` avoids it. Since 0.5.0 the browser is replaced every 100 pages. A run of 300 listings that way with no delay had 0 failures and 4 challenges. Check `result.incomplete`.
 - **Benchmark repeated runs, not one.** The slowdown only showed up after several searches in a row. A single fast run proves nothing here.
 - **Never wait silently.** The stall was hard to diagnose because nothing was logged. Challenges are now logged, limited to 60 s, and reported as `BlockedError`.
 - **A block must not look like "no results".** An empty page can be a challenge page. Check `result.incomplete` and each listing's `error`.
