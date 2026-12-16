@@ -106,7 +106,7 @@ from ricardo_categories import CATEGORIES
 # The category filter only needs each id's slug and parent, indexed here.
 _CATEGORY_PARENTS: dict[int, tuple[str, int | None]] = {c["id"]: (c["slug"], c["parent_id"]) for c in CATEGORIES}
 
-__version__ = "0.2.4"
+__version__ = "0.3.0"
 
 DEFAULT_LOCALE = "de"
 BASE_URL = "https://www.ricardo.ch"
