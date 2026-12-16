@@ -48,13 +48,11 @@ matched against the JSON-LD category breadcrumbs, which only exist once a
 listing has been visited in detail -- passing `category` together with
 `detail=False` raises `ValueError` since there is nothing to filter against.
 
-Browsers: a scrape runs one Firefox per CPU core (`os.cpu_count()`), each
-with its own `BrowserSession`, so it uses more memory and puts more load on
-ricardo.ch than a single browser would. The per-browser `delay` keeps each
-browser polite, but the combined request rate is higher, and a higher rate
-makes a Cloudflare block more likely. Apart from the retry of listings that
-fail on their first try, output is identical, in the same order, to a
-one-browser run.
+Browsers: a scrape uses `workers` browsers (DEFAULT_WORKERS unless told
+otherwise), each with its own `BrowserSession` and its own `delay`. More
+browsers mean more memory, more load on ricardo.ch and more Cloudflare
+challenges, which can make a scrape slower rather than faster. Output is the
+same, in the same order, whatever the number.
 
 This module can be used two ways:
 
@@ -83,7 +81,6 @@ import csv
 import json
 import logging
 import math
-import os
 import re
 import sys
 import threading
@@ -106,9 +103,13 @@ from ricardo_categories import CATEGORIES
 # The category filter only needs each id's slug and parent, indexed here.
 _CATEGORY_PARENTS: dict[int, tuple[str, int | None]] = {c["id"]: (c["slug"], c["parent_id"]) for c in CATEGORIES}
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 DEFAULT_LOCALE = "de"
+DEFAULT_WORKERS = 1
+"""Browsers per scrape. Cloudflare challenges every extra browser on its first
+page and slows down bursts, so more browsers are often slower -- see
+docs/REFERENCE.md, "Browser workers"."""
 BASE_URL = "https://www.ricardo.ch"
 
 # Library code only ever logs through this logger - it never calls
@@ -160,6 +161,19 @@ def _short_error(exc: Exception) -> str:
     return str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
 
 
+class BlockedError(PlaywrightError):
+    """Cloudflare's challenge page never cleared, so ricardo.ch can't be read.
+    A PlaywrightError, so existing error handling keeps working."""
+
+
+class TimeLimitError(PlaywrightError):
+    """The scrape's overall `timeout` ran out before this page was loaded."""
+
+
+_STOP_PREFIXES = ("blocked by Cloudflare", "time limit reached")
+"""How every BlockedError/TimeLimitError message starts, as seen in an `error` field."""
+
+
 class BrowserSession:
     """Wraps one camoufox browser + page for reuse across scrape() calls,
     the direct analog of AutoScout24's requests.Session reuse -- create one
@@ -171,16 +185,23 @@ class BrowserSession:
     def __init__(self, headless: bool = True):
         ensure_pinned_browser()
         self.headless = headless
+        self.challenged = False  # True while goto() is waiting on a Cloudflare challenge
+        self.deadline: float | None = None  # time.monotonic() at which goto() gives up (scrape()'s timeout)
         self._camoufox = Camoufox(headless=headless, humanize=True)
         browser = self._camoufox.__enter__()
         self.page = browser.new_page()
 
     # Titles Cloudflare's interstitial is known to use while its challenge is
     # still resolving. Not exhaustive by construction -- if a future variant
-    # slips through, the retry loop in extract_product_jsonld() is the
-    # second line of defense (this list is a fast-path optimization, not the
-    # only thing standing between a caller and a challenge page).
-    _INTERSTITIAL_TITLES = ("loading", "just a moment", "please wait", "checking your browser", "attention required")
+    # slips through, the page is read as if it were real and comes out empty.
+    _INTERSTITIAL_TITLES = (
+        "loading",
+        "just a moment",
+        "please wait",
+        "checking your browser",
+        "attention required",
+        "ricardo captcha",
+    )
 
     # Firefox network error codes (as they appear in Playwright's Page.goto
     # error message) that mean the connection itself hiccupped -- a DNS lookup
@@ -204,6 +225,25 @@ class BrowserSession:
             code in str(exc) for code in cls._TRANSIENT_NETWORK_ERRORS
         )
 
+    def _remaining(self) -> float:
+        """Seconds until the deadline (infinite without one); raises once it has passed."""
+        if self.deadline is None:
+            return math.inf
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeLimitError("time limit reached")
+        return remaining
+
+    def _on_interstitial(self) -> bool:
+        try:
+            title = self.page.title().lower()
+        except PlaywrightError as exc:
+            # The challenge navigated away mid-read: not settled yet.
+            if "context was destroyed" in str(exc):
+                return True
+            raise
+        return any(title.startswith(t) for t in self._INTERSTITIAL_TITLES)
+
     def goto(
         self,
         url: str,
@@ -212,6 +252,7 @@ class BrowserSession:
         settle_ms: int = 2000,
         network_retries: int = 3,
         network_retry_ms: int = 2000,
+        challenge_timeout: float = 60,
     ) -> None:
         """Navigate to url, tolerating Cloudflare's challenge redirect and
         short network outages.
@@ -220,25 +261,51 @@ class BrowserSession:
         navigation while the first is still in flight (surfaced by
         Playwright as an "interrupted by another navigation" error), and/or
         the challenge is still resolving after `goto` returns, leaving the
-        page on an interstitial state for a few seconds (observed titles:
-        "Loading...", "Just a moment..."). Both are transient, so poll the
-        page title past any known interstitial before treating the page as
-        ready.
+        page on an interstitial state (observed titles: "Loading...", "Just a
+        moment..."). Both usually clear, so poll the page title past any known
+        interstitial before treating the page as ready, reloading every 10
+        polls. A challenge is logged when it's first seen and when it clears.
+        One that outlasts `challenge_timeout` seconds or `attempts` loads
+        raises BlockedError.
 
         A transient network error (see _TRANSIENT_NETWORK_ERRORS) is retried
         up to `network_retries` times, `network_retry_ms` apart, before it's
         raised -- so a DNS blip doesn't cost a whole scrape.
+
+        Raises TimeLimitError once `self.deadline` has passed.
         """
+        try:
+            self._goto(url, attempts, settle_ms, network_retries, network_retry_ms, challenge_timeout)
+        finally:
+            self.challenged = False
+
+    def _goto(
+        self,
+        url: str,
+        attempts: int,
+        settle_ms: int,
+        network_retries: int,
+        network_retry_ms: int,
+        challenge_timeout: float,
+    ) -> None:
         network_failures = 0
         attempt = 0
+        challenged_at: float | None = None
         while attempt < attempts:
+            load_timeout = min(60.0, self._remaining())
+            if challenged_at is not None:
+                # Never 0: Playwright reads that as "no timeout".
+                load_timeout = min(load_timeout, max(1.0, challenge_timeout - (time.monotonic() - challenged_at)))
             try:
-                self.page.goto(url, timeout=60000)
+                response = self.page.goto(url, timeout=load_timeout * 1000)
             except PlaywrightError as exc:
                 if attempt < attempts - 1 and "interrupted by another navigation" in str(exc):
                     attempt += 1
                     self.page.wait_for_timeout(settle_ms)
                     continue
+                self._remaining()  # a load cut short by the deadline is a time limit, not a network error
+                if challenged_at is not None and isinstance(exc, PlaywrightTimeoutError):
+                    break
                 if network_failures < network_retries and self._is_transient_network_error(exc):
                     network_failures += 1
                     logger.warning(
@@ -255,12 +322,27 @@ class BrowserSession:
 
             for _ in range(10):
                 self.page.wait_for_timeout(settle_ms)
-                title = self.page.title().lower()
-                if not any(title.startswith(t) for t in self._INTERSTITIAL_TITLES):
+                if not self._on_interstitial():
+                    if challenged_at is not None:
+                        logger.info("  Cloudflare challenge cleared after %.0fs", time.monotonic() - challenged_at)
                     return
+                if challenged_at is None:
+                    challenged_at = time.monotonic()
+                    self.challenged = True
+                    logger.warning(
+                        "  Cloudflare challenge (HTTP %s) on %s -- waiting up to %.0fs for it to clear",
+                        response.status if response else "?",
+                        url,
+                        challenge_timeout,
+                    )
+                self._remaining()
+                if time.monotonic() - challenged_at >= challenge_timeout:
+                    attempt = attempts
+                    break
             attempt += 1
-        # All attempts stuck on the interstitial: hand the page back as-is rather
-        # than raising -- extract_product_jsonld()'s retry loop is the next line of defense.
+        waited = time.monotonic() - challenged_at if challenged_at is not None else 0
+        logger.warning("  Cloudflare challenge did not clear after %.0fs -- giving up on %s", waited, url)
+        raise BlockedError(f"blocked by Cloudflare: the challenge page did not clear after {waited:.0f}s")
 
     def evaluate(self, js: str) -> Any:
         return self.page.evaluate(js)
@@ -273,11 +355,6 @@ class BrowserSession:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
-
-
-def _worker_count() -> int:
-    """Browsers to run at once: one per CPU core (see the module docstring)."""
-    return os.cpu_count() or 1
 
 
 def _unwrap(outcome: Any) -> Any:
@@ -299,10 +376,29 @@ class _BrowserPool:
 
     Each worker waits `delay` seconds after its own last page before it takes
     another, so the delay applies per browser.
+
+    Backs off when Cloudflare pushes back: no worker takes a new page while
+    another is waiting on a challenge; after one page stays blocked, only the
+    calling thread's browser carries on; after MAX_BLOCKS blocked pages in a
+    row, the remaining items aren't tried and get a BlockedError outcome.
+    Past `deadline` (time.monotonic()) they get a TimeLimitError instead.
     """
 
-    def __init__(self, session: BrowserSession, *, delay: float) -> None:
-        self.workers = _worker_count()
+    MAX_BLOCKS = 2
+    GRACE = 10.0  # seconds past the deadline to wait for a helper that has stopped responding
+
+    def __init__(
+        self,
+        session: BrowserSession,
+        *,
+        delay: float,
+        workers: int | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        self.workers = DEFAULT_WORKERS if workers is None else workers
+        self._deadline = deadline
+        self._blocks = 0  # blocked pages in a row
+        self._sessions = [session]
         self._session = session
         self._delay = delay
         # Helpers match the caller's browser (headed or headless).
@@ -343,7 +439,28 @@ class _BrowserPool:
         self._work(self._session, helper=False)
         if self._fatal is not None:
             raise self._fatal
-        return [self._outcomes[i] for i in range(len(items))]
+        with self._cond:
+            unresponsive = TimeLimitError("time limit reached: the browser stopped responding")
+            return [self._outcomes.get(i, unresponsive) for i in range(len(items))]
+
+    def _stop_reason(self) -> PlaywrightError | None:
+        """Why no more pages should be tried, if so."""
+        if self._blocks >= self.MAX_BLOCKS:
+            return BlockedError("blocked by Cloudflare: not tried, because the pages before it were blocked")
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            return TimeLimitError("time limit reached before this page was tried")
+        return None
+
+    def _others_challenged(self, session: BrowserSession) -> bool:
+        return any(s is not session and getattr(s, "challenged", False) for s in self._sessions)
+
+    def _finish(self, index: int, outcome: Any) -> None:
+        """Record an outcome. Call with the lock held."""
+        self._outcomes[index] = outcome
+        self._pending -= 1
+        if self._on_done is not None:
+            self._on_done(len(self._outcomes))
+        self._cond.notify_all()
 
     def _helper(self) -> None:
         try:
@@ -351,6 +468,9 @@ class _BrowserPool:
         except Exception as exc:
             logger.warning("  could not start an extra browser (%s) -- continuing with fewer", _short_error(exc))
             return
+        session.deadline = self._deadline
+        with self._cond:
+            self._sessions.append(session)
         try:
             self._work(session, helper=True)
         finally:
@@ -362,17 +482,31 @@ class _BrowserPool:
     def _work(self, session: BrowserSession, *, helper: bool) -> None:
         while True:
             with self._cond:
-                self._cond.wait_for(lambda: bool(self._queue) or self._stopping or (not helper and self._pending == 0))
+                patience = None
+                if not helper and self._deadline is not None:
+                    patience = max(0.0, self._deadline + self.GRACE - time.monotonic())
+                self._cond.wait_for(
+                    lambda: bool(self._queue) or self._stopping or (not helper and self._pending == 0), patience
+                )
                 if self._stopping or not self._queue:
                     return
+                if helper and self.workers == 1:
+                    return  # backed off to one browser
             # Wait BEFORE claiming, so a sleeping worker never holds a page.
             last = getattr(self._local, "last", None)
             if last is not None:
                 time.sleep(max(0.0, self._delay - (time.monotonic() - last)))
             with self._cond:
-                if self._stopping or not self._queue:
+                # Polled, because a challenge clears without notifying anyone.
+                while self._others_challenged(session) and self._stop_reason() is None:
+                    self._cond.wait(0.5)
+                if self._stopping or not self._queue or (helper and self.workers == 1):
                     continue
                 index, fn, item = self._queue.popleft()
+                stopped = self._stop_reason()
+                if stopped is not None:
+                    self._finish(index, stopped)
+                    continue
             try:
                 outcome = fn(session, item)
             except PlaywrightError as exc:
@@ -398,11 +532,14 @@ class _BrowserPool:
                 continue
             self._local.last = time.monotonic()
             with self._cond:
-                self._outcomes[index] = outcome
-                self._pending -= 1
-                if self._on_done is not None:
-                    self._on_done(len(self._outcomes))
-                self._cond.notify_all()
+                if isinstance(outcome, BlockedError):
+                    self._blocks += 1
+                    if self.workers > 1:
+                        logger.warning("  blocked by Cloudflare -- continuing with a single browser")
+                        self.workers = 1
+                elif not isinstance(outcome, PlaywrightError):
+                    self._blocks = 0
+                self._finish(index, outcome)
 
     def close(self) -> None:
         """Stop the helper threads; each closes its own browser after its current item.
@@ -410,8 +547,11 @@ class _BrowserPool:
         with self._cond:
             self._stopping = True
             self._cond.notify_all()
+        patience = None if self._deadline is None else max(0.0, self._deadline - time.monotonic()) + self.GRACE
         for thread in self._threads:
-            thread.join()
+            thread.join(patience)
+            if thread.is_alive():
+                logger.warning("  an extra browser stopped responding -- leaving it behind")
 
 
 def search_listings(
@@ -422,6 +562,7 @@ def search_listings(
     verbose: bool = True,
     max_results: int | None = None,
     pool: _BrowserPool | None = None,
+    incomplete: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch every listing summary for a free-text query, deduplicated by id.
 
@@ -435,6 +576,11 @@ def search_listings(
     first empty page (or past `max_results`) are discarded. `pool` is an
     existing pool to reuse (scrape() passes one); otherwise a pool is created
     for this call and closed before it returns.
+
+    If Cloudflare blocks a later page, or the pool's time limit runs out, the
+    listings found so far are returned with a warning. A blocked first page
+    raises BlockedError (pass a list as `incomplete` to get the reason for an
+    early stop appended to it): that is not the same as a search with no results.
 
     Each returned summary has: id, title, url (full ad URL), price (the
     buy-now/fixed price, a float, or None if a listing has no numeric price
@@ -462,6 +608,12 @@ def search_listings(
             reached_end = False
             outcomes = pool.map(fetch_page, pages)
             for i, number in enumerate(pages):
+                if listings and isinstance(outcomes[i], (BlockedError, TimeLimitError)):
+                    logger.warning("  search stopped at page %d: %s", number, _short_error(outcomes[i]))
+                    if incomplete is not None:
+                        incomplete.append(_short_error(outcomes[i]))
+                    reached_end = True
+                    break
                 items = _unwrap(outcomes[i])
                 if not items and any(isinstance(later, list) and later for later in outcomes[i + 1 :]):
                     # Blank, yet a later page has results: it didn't load properly, so
@@ -762,6 +914,13 @@ def _visit_listing(session: BrowserSession, item: dict[str, Any]) -> dict[str, A
     return _listing_from_product(product, item["url"], _extract_extra_fields(next_data))
 
 
+def _worth_retrying(outcome: Any) -> bool:
+    """A blocked page would only be blocked again, and there's no time left after a time limit."""
+    if isinstance(outcome, (BlockedError, TimeLimitError)):
+        return False
+    return outcome is None or isinstance(outcome, PlaywrightError)
+
+
 def visit_all_listings(
     session: BrowserSession,
     listings: list[dict[str, Any]],
@@ -776,7 +935,7 @@ def visit_all_listings(
     page's Next.js props (see extract_next_data()) -- no extra
     navigation needed for the latter.
 
-    Listings are visited by a pool of browser workers (one per CPU core by
+    Listings are visited by a pool of browser workers (DEFAULT_WORKERS by
     default) and returned in input order. `pool` is an existing pool to
     reuse; otherwise one is created for this call and closed before it returns.
 
@@ -792,7 +951,8 @@ def visit_all_listings(
     A listing whose page can't be loaded at all -- a browser error that
     BrowserSession.goto()'s own network retries didn't get past -- doesn't
     abort the run. After the first pass, each such listing (and each one
-    with no product data) gets one more try; a listing that still can't be
+    with no product data) gets one more try, unless Cloudflare blocked it or
+    the time limit ran out; a listing that still can't be
     loaded is kept as its search-summary record plus an `error` field
     holding the reason (e.g. "Page.goto: NS_ERROR_UNKNOWN_HOST").
     """
@@ -807,7 +967,7 @@ def visit_all_listings(
         pool = _BrowserPool(session, delay=delay)
     try:
         outcomes = pool.map(_visit_listing, listings, on_done=progress)
-        retry = [i for i, outcome in enumerate(outcomes) if outcome is None or isinstance(outcome, PlaywrightError)]
+        retry = [i for i, outcome in enumerate(outcomes) if _worth_retrying(outcome)]
         if retry:
             if verbose:
                 logger.info("  retrying %d listing(s) that failed to load or had no product data", len(retry))
@@ -953,6 +1113,7 @@ class ScrapeResult:
     total_elements: int
     listings: list[dict[str, Any]] = field(default_factory=list)  # raw per-listing records
     rows: list[dict[str, Any]] = field(default_factory=list)  # flattened dicts, one per listing, CSV-ready
+    incomplete: str | None = None  # why the scrape stopped early (Cloudflare block, time limit), else None
 
     def to_csv(self, path: str) -> None:
         save_csv(self.rows, path)
@@ -974,6 +1135,8 @@ def scrape(
     verbose: bool = True,
     headless: bool = True,
     session: BrowserSession | None = None,
+    workers: int = DEFAULT_WORKERS,
+    timeout: float | None = None,
 ) -> ScrapeResult:
     """Search ricardo.ch for a free-text query and return the results in memory.
 
@@ -1007,34 +1170,60 @@ def scrape(
             its own setting.
         session: Optional BrowserSession to reuse (e.g. across repeated
             calls). A new one is created -- and closed at the end of this
-            call -- if not given. Search and detail work run on one browser
-            per CPU core (os.cpu_count()): this session plus helper browsers
-            that this call opens and closes itself. Results are the same as
-            a single-browser run, in the same order, apart from the retry of
-            listings that fail on their first try.
+            call -- if not given.
+        workers: How many browsers to use: the session's plus helper browsers
+            that this call opens and closes itself. More isn't always faster:
+            Cloudflare challenges each new browser and slows down bursts.
+            Order and content of the results don't depend on it.
+        timeout: Optional limit in seconds on the whole call, not counting
+            browser start-up and shutdown. When it runs out, listings not yet
+            visited keep their summary fields plus an `error`.
 
     Returns:
         A ScrapeResult with `.listings` (raw per-listing records) and
-        `.rows` (flattened dicts, one per listing, sorted by price).
+        `.rows` (flattened dicts, one per listing, sorted by price). If
+        Cloudflare or `timeout` cut it short, `.incomplete` says why.
 
     Raises:
         ValueError: if price_from > price_to, or if category is given with
-            detail=False (category data only exists after a detail visit).
+            detail=False (category data only exists after a detail visit),
+            or if workers < 1 or timeout <= 0.
+        BlockedError: if Cloudflare blocks the first search page.
     """
     if price_from is not None and price_to is not None and price_from > price_to:
         raise ValueError(f"price_from ({price_from}) cannot be greater than price_to ({price_to})")
     if category is not None and not detail:
         raise ValueError("category filtering requires detail=True (category isn't in the search summary)")
 
+    if workers < 1:
+        raise ValueError(f"workers ({workers}) must be at least 1")
+    if timeout is not None and timeout <= 0:
+        raise ValueError(f"timeout ({timeout}) must be greater than 0")
+
     owns_session = session is None
     session = session or BrowserSession(headless=headless)
-    pool = _BrowserPool(session, delay=delay)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    session.deadline = deadline
+    pool = _BrowserPool(session, delay=delay, workers=workers, deadline=deadline)
+    incomplete: list[str] = []
     try:
         if verbose:
             logger.info("Searching ricardo.ch/%s for %r ...", locale, query)
-        listings = search_listings(
-            session, query, locale=locale, delay=delay, verbose=verbose, max_results=max_results, pool=pool
-        )
+        try:
+            listings = search_listings(
+                session,
+                query,
+                locale=locale,
+                delay=delay,
+                verbose=verbose,
+                max_results=max_results,
+                pool=pool,
+                incomplete=incomplete,
+            )
+        except TimeLimitError as exc:
+            logger.warning("  time limit reached before any search results were loaded")
+            incomplete.append(_short_error(exc))
+            listings = []
         total_elements = len(listings)
 
         if price_from is not None or price_to is not None:
@@ -1057,6 +1246,8 @@ def scrape(
             if failed:
                 logger.warning("  %d/%d listings could not be loaded -- see their 'error' field", failed, len(listings))
 
+            incomplete += [item["error"] for item in listings if item.get("error", "").startswith(_STOP_PREFIXES)]
+
             if category is not None:
                 before = len(listings)
                 # A listing that failed to load has no categories to check, so
@@ -1069,6 +1260,7 @@ def scrape(
                 if verbose:
                     logger.info("  category filter: %d/%d listings kept", len(listings), before)
     finally:
+        session.deadline = None
         try:
             pool.close()
         finally:
@@ -1085,6 +1277,7 @@ def scrape(
         total_elements=total_elements,
         listings=listings,
         rows=rows,
+        incomplete=incomplete[0] if incomplete else None,
     )
 
 
@@ -1118,6 +1311,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "from search results (faster, fewer fields).",
     )
     parser.add_argument("--delay", type=float, default=1.5, help="Delay in seconds between requests.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help="How many browsers to use (default: %(default)s). More can be slower: Cloudflare challenges each one.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Stop after this many seconds and keep what was collected so far (default: no limit).",
+    )
     parser.add_argument("--max-results", type=int, default=None, help="Cap on how many listings to collect.")
     parser.add_argument("--price-from", type=float, default=None, help="Minimum price in CHF (inclusive).")
     parser.add_argument("--price-to", type=float, default=None, help="Maximum price in CHF (inclusive).")
@@ -1179,6 +1384,8 @@ def main(argv: list[str] | None = None) -> int:
         max_results=args.max_results,
         verbose=True,
         headless=not args.show_browser,
+        workers=args.workers,
+        timeout=args.timeout,
     )
 
     out_base = args.out or _slugify(result.query)
@@ -1187,6 +1394,8 @@ def main(argv: list[str] | None = None) -> int:
     result.to_csv(csv_path)
     result.to_json(json_path)
 
+    if result.incomplete:
+        logger.warning("Incomplete results: %s", result.incomplete)
     logger.info("\nDone. %d unique listings found.", len(result.rows))
     logger.info("  CSV:  %s", csv_path)
     logger.info("  JSON: %s", json_path)

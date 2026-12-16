@@ -49,7 +49,9 @@ Prints progress, then writes `laptop.csv` and `laptop.json` in the current direc
 | `--no-detail` | Skip visiting each listing's own page; keep only summary fields |
 | `--price-from` / `--price-to` | Filter by price in CHF, client-side (inclusive, either end optional) |
 | `--max-results` | Cap on how many listings to collect |
-| `--delay` | Seconds between requests, per browser (default `1.5`) — raise this if you get rate-limited. Each of the one-per-core browsers waits this long between its own pages |
+| `--delay` | Seconds between requests, per browser (default `1.5`) — raise this if you get rate-limited |
+| `--workers` | How many browsers to use. More can be slower, because Cloudflare challenges each one: see [docs/REFERENCE.md](docs/REFERENCE.md#browser-workers) |
+| `--timeout` | Stop after this many seconds and keep what was collected so far (default: no limit) |
 | `--show-browser` | Show the browser window instead of running fully headless (default: no window) |
 | `-v` / `--verbose` | Also show debug-level detail |
 | `-q` / `--quiet` | Suppress progress output; only warnings/errors (mutually exclusive with `-v`) |
@@ -110,7 +112,19 @@ Unit tests mock the browser layer entirely (via `FakeBrowserSession`) and cover 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup and pre-PR checks.
 
-Be a reasonable citizen: the delay between requests is intentional, and this renders real pages through real browsers, not a lightweight API call. A scrape runs one Firefox per CPU core, which means more memory use, more load on ricardo.ch, and a higher chance of a Cloudflare block. If that is too much for your use, raise `--delay` (it applies per browser).
+Be a reasonable citizen: the delay between requests is intentional, and this renders real pages through real browsers, not a lightweight API call. Raising `--workers` means more memory use, more load on ricardo.ch, and more Cloudflare challenges, which often makes a scrape slower.
+
+## Lessons learned
+
+What running this against the live site has taught us (measured in December 2026 on an 8-core Mac, few runs each, so treat the numbers as rough):
+
+- **The limit is Cloudflare, not the CPU.** 0.3.0 ran one browser per CPU core. One 48-listing scrape was about 5× faster, but repeated small searches stalled: each browser was challenged, and some pages took up to 105 s to clear.
+- **More browsers can be slower.** Five back-to-back searches of 5 listings took 185 s with 1 browser and 197 s with 2. That's why the default is 1.
+- **Benchmark repeated runs, not one.** The slowdown only showed up after several searches in a row. A single fast run proves nothing here.
+- **Never wait silently.** The stall was hard to diagnose because nothing was logged. Challenges are now logged, limited to 60 s, and reported as `BlockedError`.
+- **A block must not look like "no results".** An empty page can be a challenge page. Check `result.incomplete` and each listing's `error`.
+- **Missing data should be loud.** Ricardo moved its page data from `__NEXT_DATA__` to `__next_f`, and location, seller rating and delivery options went silently empty. The scraper now warns when that data is missing.
+- **Set a `timeout` in unattended jobs,** and leave a few minutes between attempts after a block.
 
 ## License
 

@@ -180,13 +180,3 @@ def test_goto_network_retries_are_configurable(monkeypatch):
 def test_short_error_keeps_only_the_first_line():
     assert scraper._short_error(Exception(_DNS_ERROR)) == "Page.goto: NS_ERROR_UNKNOWN_HOST"
     assert scraper._short_error(ValueError("")) == "ValueError"
-
-
-def test_goto_hands_back_the_page_after_all_attempts_stay_on_the_interstitial(monkeypatch):
-    session, page = _session_with_goto(monkeypatch, None)
-    page.title.return_value = "Just a moment..."
-
-    session.goto("https://www.ricardo.ch/de/s/laptop", attempts=2, settle_ms=0)  # returns, doesn't raise
-
-    assert page.goto.call_count == 2
-    assert page.title.call_count == 20  # 10 title polls per attempt
