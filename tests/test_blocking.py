@@ -472,3 +472,115 @@ def test_a_time_limit_before_any_result_gives_an_empty_incomplete_result(fake_se
     result = scrape("laptop", session=session, timeout=5)
     assert result.listings == []
     assert result.incomplete == "time limit reached"
+
+
+# --- listings that fail to load make the result incomplete ---------------------------
+
+NET = "Page.goto: NS_ERROR_NET_RESET"
+ABORT = "Page.goto: NS_BINDING_ABORTED"
+
+
+def _session_with_listings(fake_session_factory, summary_item_factory, product_jsonld_factory, outcomes, **extra):
+    """A session whose search finds one listing per entry of `outcomes`. An entry is
+    None (the listing loads), a message (its page fails with that PlaywrightError
+    every time), or an exception instance (raised as-is)."""
+    goto_errors = {
+        _item_url(i): outcome if isinstance(outcome, Exception) else PlaywrightError(outcome)
+        for i, outcome in enumerate(outcomes)
+        if outcome is not None
+    }
+    return fake_session_factory(
+        search_responses={_url(1): [summary_item_factory(listing_id=str(i)) for i in range(len(outcomes))]},
+        detail_responses={_item_url(i): product_jsonld_factory(listing_id=str(i)) for i in range(len(outcomes))},
+        goto_errors=goto_errors,
+        **extra,
+    )
+
+
+def test_one_failed_listing_makes_the_result_incomplete(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    session = _session_with_listings(
+        fake_session_factory, summary_item_factory, product_jsonld_factory, [None, NET, None]
+    )
+
+    result = scrape("laptop", session=session)
+
+    assert len(result.listings) == 3
+    assert result.incomplete == f"1 of 3 listings could not be loaded (most common error: {NET})"
+
+
+def test_the_most_common_error_is_reported(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    session = _session_with_listings(
+        fake_session_factory, summary_item_factory, product_jsonld_factory, [NET, ABORT, NET, ABORT, ABORT]
+    )
+
+    result = scrape("laptop", session=session)
+
+    assert result.incomplete == f"5 of 5 listings could not be loaded (most common error: {ABORT})"
+
+
+@pytest.mark.parametrize(("outcomes", "common"), [([ABORT, NET, NET, ABORT], ABORT), ([NET, ABORT, ABORT, NET], NET)])
+def test_on_a_tie_the_error_seen_first_is_reported(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep, outcomes, common
+):
+    session = _session_with_listings(fake_session_factory, summary_item_factory, product_jsonld_factory, outcomes)
+
+    result = scrape("laptop", session=session)
+
+    assert result.incomplete == f"4 of 4 listings could not be loaded (most common error: {common})"
+
+
+def test_a_block_keeps_priority_over_failed_listings(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    session = _session_with_listings(
+        fake_session_factory, summary_item_factory, product_jsonld_factory, [BLOCK, NET, None]
+    )
+
+    result = scrape("laptop", session=session)
+
+    assert result.incomplete == "blocked by Cloudflare: test"
+
+
+def test_a_time_limit_keeps_priority_over_failed_listings(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    session = _session_with_listings(
+        fake_session_factory,
+        summary_item_factory,
+        product_jsonld_factory,
+        [TimeLimitError("time limit reached"), NET],
+    )
+
+    result = scrape("laptop", session=session)
+
+    assert result.incomplete == "time limit reached"
+
+
+def test_failures_are_counted_before_the_category_filter(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    session = fake_session_factory(
+        search_responses={_url(1): [summary_item_factory(listing_id=str(i)) for i in range(3)]},
+        detail_responses={
+            _item_url(0): product_jsonld_factory(listing_id="0", categories=("computer-netzwerk-1",)),
+            _item_url(2): product_jsonld_factory(listing_id="2"),
+        },
+        goto_errors={_item_url(1): PlaywrightError(NET)},
+    )
+
+    result = scrape("laptop", session=session, category="39272")
+
+    assert [item["id"] for item in result.listings] == ["1", "2"]  # listing 0 is filtered out
+    assert result.incomplete == f"1 of 3 listings could not be loaded (most common error: {NET})"
+
+
+def test_nothing_is_incomplete_when_every_listing_loads(
+    fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    session = _session_with_listings(fake_session_factory, summary_item_factory, product_jsonld_factory, [None, None])
+
+    assert scrape("laptop", session=session).incomplete is None

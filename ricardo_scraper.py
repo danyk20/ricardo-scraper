@@ -85,7 +85,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -103,7 +103,7 @@ from ricardo_categories import CATEGORIES
 # The category filter only needs each id's slug and parent, indexed here.
 _CATEGORY_PARENTS: dict[int, tuple[str, int | None]] = {c["id"]: (c["slug"], c["parent_id"]) for c in CATEGORIES}
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 DEFAULT_LOCALE = "de"
 DEFAULT_WORKERS = 1
@@ -1241,7 +1241,8 @@ class ScrapeResult:
     total_elements: int
     listings: list[dict[str, Any]] = field(default_factory=list)  # raw per-listing records
     rows: list[dict[str, Any]] = field(default_factory=list)  # flattened dicts, one per listing, CSV-ready
-    incomplete: str | None = None  # why the scrape stopped early (Cloudflare block, time limit), else None
+    # Why results are missing, else None: the scrape stopped early (block, time limit), or listings failed to load.
+    incomplete: str | None = None
 
     def to_csv(self, path: str) -> None:
         save_csv(self.rows, path)
@@ -1313,7 +1314,10 @@ def scrape(
     Returns:
         A ScrapeResult with `.listings` (raw per-listing records) and
         `.rows` (flattened dicts, one per listing, sorted by price). If
-        Cloudflare or `timeout` cut it short, `.incomplete` says why.
+        Cloudflare or `timeout` cut it short, `.incomplete` says why. It's
+        also set when only some listings could not be loaded (each of those
+        has an `error`); the reason is then the count and the most common
+        error. Listings skipped for having no product data aren't counted.
 
     Raises:
         ValueError: if price_from > price_to, or if category is given with
@@ -1378,6 +1382,16 @@ def scrape(
                 logger.warning("  %d/%d listings could not be loaded -- see their 'error' field", failed, len(listings))
 
             incomplete += [item["error"] for item in listings if item.get("error", "").startswith(_STOP_PREFIXES)]
+            if not incomplete:
+                # Counted here, over every listing visited, before the category filter.
+                # Ties go to the error seen first.
+                errors = [item["error"] for item in listings if item.get("error")]
+                if errors:
+                    counts = Counter(errors)
+                    common = max(counts, key=lambda error: counts[error])
+                    incomplete.append(
+                        f"{len(errors)} of {len(listings)} listings could not be loaded (most common error: {common})"
+                    )
 
             if category is not None:
                 before = len(listings)

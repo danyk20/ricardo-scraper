@@ -192,3 +192,25 @@ def test_main_passes_workers_and_timeout_and_reports_incomplete_results(tmp_path
     assert main(["laptop", "--workers", "2", "--timeout", "30"]) == 0
     assert (seen["workers"], seen["timeout"]) == (2, 30)
     assert "Incomplete results: time limit reached" in capsys.readouterr().err
+
+
+def test_main_warns_when_some_listings_could_not_be_loaded(
+    tmp_path, monkeypatch, capsys, fake_session_factory, summary_item_factory, product_jsonld_factory, no_sleep
+):
+    from playwright.sync_api import Error as PlaywrightError
+
+    from ricardo_scraper import BASE_URL
+
+    net = "Page.goto: NS_ERROR_NET_RESET"
+    session = fake_session_factory(
+        search_responses={f"{BASE_URL}/de/s/laptop?page=1": [summary_item_factory(listing_id=str(i)) for i in (1, 2)]},
+        detail_responses={f"{BASE_URL}/de/a/test-laptop-2/": product_jsonld_factory(listing_id="2")},
+        goto_errors={f"{BASE_URL}/de/a/test-laptop-1/": PlaywrightError(net)},
+    )
+    monkeypatch.setattr(scraper, "BrowserSession", lambda headless=True: session)
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["laptop"]) == 0
+    assert (
+        f"Incomplete results: 1 of 2 listings could not be loaded (most common error: {net})" in capsys.readouterr().err
+    )

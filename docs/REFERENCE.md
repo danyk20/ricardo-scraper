@@ -139,8 +139,13 @@ score, and a cooldown reliably clears it.
   fields plus an `error` starting with `"time limit reached"`. The limit
   can't interrupt the calling thread's own browser if that browser stops
   responding altogether.
-- **`ScrapeResult.incomplete`** says why a scrape stopped early or had
-  blocked pages. It's `None` for a complete one.
+- **`ScrapeResult.incomplete`** says why results are missing. A scrape that
+  stopped early or had blocked pages gets that reason. If listings failed to
+  load for any other reason, it says how many, e.g. `"71 of 200 listings could
+  not be loaded (most common error: NS_BINDING_ABORTED)"`, with the error
+  stored in each listing's `error` field. Otherwise it's
+  `None`. So a set value doesn't always mean the scrape stopped early. Listings
+  skipped for having no product data aren't counted; they only log a warning.
 
 ### Network errors
 
@@ -296,7 +301,7 @@ class ScrapeResult:
     total_elements: int  # number of unique listings found by the search phase
     listings: list[dict]  # raw per-listing records -- see "Data structure" below
     rows: list[dict]  # flattened dicts, one per listing, CSV-ready, sorted by price ascending
-    incomplete: str | None  # why the scrape stopped early (block, time limit), or None
+    incomplete: str | None  # why results are missing (stopped early, or N listings failed to load), or None
 
     def to_csv(self, path: str) -> None: ...  # writes self.rows
     def to_json(self, path: str) -> None: ...  # writes self.listings

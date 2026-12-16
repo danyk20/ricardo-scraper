@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+
+- `ScrapeResult.incomplete` is now set when listings fail to load, not only when
+  the scrape stops early. With no other reason, it reads "N of M listings could
+  not be loaded (most common error: ...)", where the error is the one stored in
+  the listings' `error` fields. A block, a time limit or a stopped search is
+  still reported first, unchanged. The per-listing errors, retries and the
+  listings kept are as before.
+
 ## [0.4.0] - 2026-12-16
 
 ### Changed
