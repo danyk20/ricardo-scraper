@@ -65,3 +65,36 @@ def test_search_listings_skips_items_with_no_id(fake_session_factory, no_sleep):
     session = fake_session_factory(search_responses={_url("laptop", 1): [{"id": None, "title": "broken card"}]})
     listings = search_listings(session, "laptop", verbose=False)
     assert listings == []
+
+
+def test_an_empty_read_is_read_again_after_two_seconds_without_navigating_again(
+    fake_session_factory, summary_item_factory, no_sleep
+):
+    session = fake_session_factory(search_responses={_url("laptop", 1): [summary_item_factory(listing_id="1")]})
+    real_evaluate = session.evaluate
+    reads, waits = [], []
+
+    def evaluate(js):
+        reads.append(1)
+        return [] if len(reads) == 1 else real_evaluate(js)
+
+    session.evaluate = evaluate
+    session.page.wait_for_timeout = waits.append
+
+    listings = search_listings(session, "laptop", verbose=False)
+
+    assert [item["id"] for item in listings] == ["1"]
+    assert session.goto_log[0] == _url("laptop", 1)
+    assert waits == [2000, 2000]  # page 1 (empty, then filled); page 2, the end (empty twice)
+    assert len(reads) == 4
+    assert session.goto_log == [_url("laptop", 1), _url("laptop", 2)]
+
+
+def test_a_page_still_empty_after_the_second_read_is_the_end(fake_session_factory, no_sleep):
+    session = fake_session_factory(search_responses={})
+    waits = []
+    session.page.wait_for_timeout = waits.append
+
+    assert search_listings(session, "laptop", verbose=False) == []
+    assert waits == [2000]
+    assert session.goto_log == [_url("laptop", 1)]  # not navigated again

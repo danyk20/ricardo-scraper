@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-16
+
+### Changed
+
+- Pages load without waiting for the full page load. `BrowserSession.goto()`
+  returns once the HTML is parsed, which is where ricardo.ch's data is,
+  instead of waiting for the load event plus a fixed 2 s settle. The earlier
+  measurements were a median of about 3.3 s per page (sometimes 60 s), against
+  about 0.8 s until the HTML is parsed.
+- An interstitial page is re-checked every 250 ms for up to `settle_ms` before
+  it's taken for a Cloudflare challenge, so a brief "Loading..." isn't logged
+  as one.
+- After a slow Cloudflare challenge (10 s or more) or a blocked page, the
+  pause between pages grows for the whole run: it doubles, up to 8 times the
+  usual pause. Quick challenges (under 10 s) double it only every third time,
+  so they can still add up. Ten clean pages in a row halve it again and forget
+  the quick challenges. The pause is at least 1.5 s times the factor, even when
+  `delay` is lower.
+- A search page that comes back empty is read once more after 2 s before it's
+  taken as the end of the results. The page isn't navigated to again.
+
+### Added
+
+- `BrowserSession.challenges`: how many Cloudflare challenges have been
+  declared on that browser.
+- `BrowserSession.last_challenge_seconds`: how long the latest page's challenge
+  lasted, or `None`.
+
 ## [0.3.1] - 2026-12-16
 
 ### Fixed

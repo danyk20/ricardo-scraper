@@ -103,7 +103,7 @@ from ricardo_categories import CATEGORIES
 # The category filter only needs each id's slug and parent, indexed here.
 _CATEGORY_PARENTS: dict[int, tuple[str, int | None]] = {c["id"]: (c["slug"], c["parent_id"]) for c in CATEGORIES}
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 DEFAULT_LOCALE = "de"
 DEFAULT_WORKERS = 1
@@ -186,6 +186,9 @@ class BrowserSession:
         ensure_pinned_browser()
         self.headless = headless
         self.challenged = False  # True while goto() is waiting on a Cloudflare challenge
+        self.challenges = 0  # Cloudflare challenges declared on this browser, so far
+        self.last_challenge_seconds: float | None = None  # how long the latest goto()'s challenge lasted (None if none)
+        self._challenge_started: float | None = None  # time.monotonic() at which the open challenge was declared
         self.deadline: float | None = None  # time.monotonic() at which goto() gives up (scrape()'s timeout)
         self._camoufox = Camoufox(headless=headless, humanize=True)
         browser = self._camoufox.__enter__()
@@ -257,14 +260,21 @@ class BrowserSession:
         """Navigate to url, tolerating Cloudflare's challenge redirect and
         short network outages.
 
+        The navigation returns once the response starts (`wait_until="commit"`),
+        and then waits until the HTML is parsed (`document.readyState` is no
+        longer "loading"): ricardo.ch's data is in that HTML, so there's no
+        need to wait for the full load event.
+
         Cloudflare occasionally kicks off a second (challenge-solving)
         navigation while the first is still in flight (surfaced by
         Playwright as an "interrupted by another navigation" error), and/or
         the challenge is still resolving after `goto` returns, leaving the
         page on an interstitial state (observed titles: "Loading...", "Just a
-        moment..."). Both usually clear, so poll the page title past any known
-        interstitial before treating the page as ready, reloading every 10
-        polls. A challenge is logged when it's first seen and when it clears.
+        moment..."). An interstitial is re-checked every 250 ms for up to
+        `settle_ms`, so a brief one isn't taken for a challenge. Once a
+        challenge is declared, the page title is polled every `settle_ms`,
+        reloading every 10 polls. A challenge is logged when it's first seen
+        and when it clears.
         One that outlasts `challenge_timeout` seconds or `attempts` loads
         raises BlockedError.
 
@@ -274,10 +284,53 @@ class BrowserSession:
 
         Raises TimeLimitError once `self.deadline` has passed.
         """
+        self.last_challenge_seconds = None
         try:
             self._goto(url, attempts, settle_ms, network_retries, network_retry_ms, challenge_timeout)
         finally:
             self.challenged = False
+            self._end_challenge()  # a challenge still open here ended in a block, the deadline, or a crash
+
+    def _end_challenge(self) -> None:
+        """Record how long the open challenge has lasted, if there is one."""
+        if self._challenge_started is not None:
+            self.last_challenge_seconds = time.monotonic() - self._challenge_started
+            self._challenge_started = None
+
+    _PARSED_JS = "document.readyState !== 'loading'"
+
+    def _load_timeout(self, challenged_at: float | None, challenge_timeout: float) -> float:
+        """Seconds a page load may take: 60 at most, within the deadline, and within
+        `challenge_timeout` once a challenge has started. Never 0 -- Playwright reads
+        that as "no timeout"."""
+        load_timeout = min(60.0, self._remaining())
+        if challenged_at is not None:
+            load_timeout = min(load_timeout, max(1.0, challenge_timeout - (time.monotonic() - challenged_at)))
+        return load_timeout
+
+    def _wait_parsed(self, seconds: float) -> None:
+        """Wait up to `seconds` for the HTML to be parsed. A navigation that a challenge
+        starts mid-wait ("context was destroyed") leaves the page unsettled; the caller's
+        interstitial check decides what happens next."""
+        self._remaining()
+        try:
+            self.page.wait_for_function(self._PARSED_JS, timeout=max(1.0, seconds) * 1000)
+        except PlaywrightError as exc:
+            if "context was destroyed" not in str(exc):
+                raise
+
+    def _interstitial_clears(self, settle_ms: int) -> bool:
+        """Whether the interstitial showing now clears within `settle_ms`, re-checking
+        every 250 ms. False means it's still there after that: a challenge."""
+        waited = 0
+        while self._on_interstitial():
+            if waited >= settle_ms:
+                return False
+            step = min(250, settle_ms - waited)
+            self._remaining()
+            self.page.wait_for_timeout(step)
+            waited += step
+        return True
 
     def _goto(
         self,
@@ -292,12 +345,42 @@ class BrowserSession:
         attempt = 0
         challenged_at: float | None = None
         while attempt < attempts:
-            load_timeout = min(60.0, self._remaining())
-            if challenged_at is not None:
-                # Never 0: Playwright reads that as "no timeout".
-                load_timeout = min(load_timeout, max(1.0, challenge_timeout - (time.monotonic() - challenged_at)))
+            load_timeout = self._load_timeout(challenged_at, challenge_timeout)
+            load_end = time.monotonic() + load_timeout
             try:
-                response = self.page.goto(url, timeout=load_timeout * 1000)
+                response = self.page.goto(url, wait_until="commit", timeout=load_timeout * 1000)
+                self._wait_parsed(load_end - time.monotonic())
+                if not self._on_interstitial():
+                    if challenged_at is not None:
+                        logger.info("  Cloudflare challenge cleared after %.0fs", time.monotonic() - challenged_at)
+                    self._end_challenge()
+                    return
+                if challenged_at is None:
+                    if self._interstitial_clears(settle_ms):
+                        self._wait_parsed(self._load_timeout(None, challenge_timeout))
+                        return
+                    challenged_at = time.monotonic()
+                    self._challenge_started = challenged_at
+                    self.challenged = True
+                    self.challenges += 1
+                    logger.warning(
+                        "  Cloudflare challenge (HTTP %s) on %s -- waiting up to %.0fs for it to clear",
+                        response.status if response else "?",
+                        url,
+                        challenge_timeout,
+                    )
+                for _ in range(10):
+                    self.page.wait_for_timeout(settle_ms)
+                    if not self._on_interstitial():
+                        logger.info("  Cloudflare challenge cleared after %.0fs", time.monotonic() - challenged_at)
+                        self._end_challenge()
+                        self._wait_parsed(self._load_timeout(challenged_at, challenge_timeout))
+                        return
+                    self._remaining()
+                    if time.monotonic() - challenged_at >= challenge_timeout:
+                        attempt = attempts
+                        break
+                attempt += 1
             except PlaywrightError as exc:
                 if attempt < attempts - 1 and "interrupted by another navigation" in str(exc):
                     attempt += 1
@@ -319,28 +402,8 @@ class BrowserSession:
                     self.page.wait_for_timeout(network_retry_ms)
                     continue
                 raise
-
-            for _ in range(10):
-                self.page.wait_for_timeout(settle_ms)
-                if not self._on_interstitial():
-                    if challenged_at is not None:
-                        logger.info("  Cloudflare challenge cleared after %.0fs", time.monotonic() - challenged_at)
-                    return
-                if challenged_at is None:
-                    challenged_at = time.monotonic()
-                    self.challenged = True
-                    logger.warning(
-                        "  Cloudflare challenge (HTTP %s) on %s -- waiting up to %.0fs for it to clear",
-                        response.status if response else "?",
-                        url,
-                        challenge_timeout,
-                    )
-                self._remaining()
-                if time.monotonic() - challenged_at >= challenge_timeout:
-                    attempt = attempts
-                    break
-            attempt += 1
         waited = time.monotonic() - challenged_at if challenged_at is not None else 0
+        self._end_challenge()
         logger.warning("  Cloudflare challenge did not clear after %.0fs -- giving up on %s", waited, url)
         raise BlockedError(f"blocked by Cloudflare: the challenge page did not clear after {waited:.0f}s")
 
@@ -375,7 +438,10 @@ class _BrowserPool:
     caller's session is never closed here.
 
     Each worker waits `delay` seconds after its own last page before it takes
-    another, so the delay applies per browser.
+    another, so the delay applies per browser. After a slow Cloudflare challenge
+    (or a block), the pause between pages grows for the whole pool; quick
+    challenges grow it only when they pile up. It shrinks again after clean
+    pages (see _record_page).
 
     Backs off when Cloudflare pushes back: no worker takes a new page while
     another is waiting on a challenge; after one page stays blocked, only the
@@ -386,6 +452,11 @@ class _BrowserPool:
 
     MAX_BLOCKS = 2
     GRACE = 10.0  # seconds past the deadline to wait for a helper that has stopped responding
+    MAX_SLOWDOWN = 8  # the pause between pages is at most this many times the usual one
+    SLOWDOWN_FLOOR = 1.5  # seconds: the pause after a challenge is at least this long, times the slowdown
+    CLEAN_PAGES_TO_SPEED_UP = 10  # clean pages in a row before the slowdown halves (and quick challenges are forgotten)
+    SLOW_CHALLENGE = 10.0  # a challenge lasting at least this many seconds slows the pool down at once
+    QUICK_CHALLENGES_TO_BRAKE = 3  # every this-many quick challenges slow the pool down too
 
     def __init__(
         self,
@@ -412,6 +483,9 @@ class _BrowserPool:
         self._stopping = False
         self._threads: list[threading.Thread] = []
         self._local = threading.local()  # .last: when this thread last finished a page
+        self._slowdown = 1  # pool-wide factor on the pause between pages, doubled by each challenge
+        self._clean_pages = 0  # pages in a row without a challenge, since the last change
+        self._quick_challenges = 0  # quick challenges since the last slowdown change or clean streak
 
     def map(
         self,
@@ -462,6 +536,51 @@ class _BrowserPool:
             self._on_done(len(self._outcomes))
         self._cond.notify_all()
 
+    def _record_page(self, session: Any, challenges_before: int, outcome: Any) -> None:
+        """Adapt the pool-wide pause to the page that was just taken on `session`.
+
+        A challenge that lasted SLOW_CHALLENGE seconds, or ended in a block, doubles
+        the pause at once. A quick one (cleared sooner) doubles it only every
+        QUICK_CHALLENGES_TO_BRAKE-th time, so quick challenges that pile up still
+        count. A page with a quick challenge that doesn't brake is not a clean page.
+        CLEAN_PAGES_TO_SPEED_UP clean pages in a row forget the quick challenges and
+        halve the pause. Crashed pages are not recorded at all.
+        """
+        challenged = getattr(session, "challenges", 0) > challenges_before
+        with self._cond:
+            old = self._slowdown
+            if challenged:
+                self._clean_pages = 0
+                duration = getattr(session, "last_challenge_seconds", None)
+                slow = isinstance(outcome, BlockedError) or (duration is not None and duration >= self.SLOW_CHALLENGE)
+                if not slow:
+                    self._quick_challenges += 1
+                    slow = self._quick_challenges >= self.QUICK_CHALLENGES_TO_BRAKE
+                if slow:
+                    self._quick_challenges = 0
+                    self._slowdown = min(self.MAX_SLOWDOWN, self._slowdown * 2)
+                    if self._slowdown != old:
+                        logger.info("  Cloudflare challenge -- pausing longer between pages (x%d)", self._slowdown)
+            else:
+                self._clean_pages += 1
+                if self._clean_pages >= self.CLEAN_PAGES_TO_SPEED_UP:
+                    self._clean_pages = 0
+                    self._quick_challenges = 0
+                    if self._slowdown > 1:
+                        self._slowdown //= 2
+                        logger.info("  pages are loading cleanly -- pausing less between pages (x%d)", self._slowdown)
+
+    def _pause_before_next(self, last: float) -> float:
+        """Seconds to sleep before taking the next page, given when this thread last finished one.
+        Never past the deadline."""
+        with self._cond:
+            slowdown = self._slowdown
+        gap = self._delay if slowdown == 1 else max(self._delay, self.SLOWDOWN_FLOOR) * slowdown
+        pause = gap - (time.monotonic() - last)
+        if self._deadline is not None:
+            pause = min(pause, self._deadline - time.monotonic())
+        return max(0.0, pause)
+
     def _helper(self) -> None:
         try:
             session = BrowserSession(headless=self._headless)
@@ -495,7 +614,7 @@ class _BrowserPool:
             # Wait BEFORE claiming, so a sleeping worker never holds a page.
             last = getattr(self._local, "last", None)
             if last is not None:
-                time.sleep(max(0.0, self._delay - (time.monotonic() - last)))
+                time.sleep(self._pause_before_next(last))
             with self._cond:
                 # Polled, because a challenge clears without notifying anyone.
                 while self._others_challenged(session) and self._stop_reason() is None:
@@ -507,6 +626,7 @@ class _BrowserPool:
                 if stopped is not None:
                     self._finish(index, stopped)
                     continue
+            challenges_before = getattr(session, "challenges", 0)
             try:
                 outcome = fn(session, item)
             except PlaywrightError as exc:
@@ -524,12 +644,14 @@ class _BrowserPool:
                     return
                 outcome = exc
             except Exception as exc:
+                self._record_page(session, challenges_before, exc)
                 with self._cond:
                     self._fatal = exc
                     self._pending -= len(self._queue) + 1
                     self._queue.clear()
                     self._cond.notify_all()
                 continue
+            self._record_page(session, challenges_before, outcome)
             self._local.last = time.monotonic()
             with self._cond:
                 if isinstance(outcome, BlockedError):
@@ -590,7 +712,13 @@ def search_listings(
 
     def fetch_page(page_session: BrowserSession, page_num: int) -> Any:
         page_session.goto(f"{BASE_URL}/{locale}/s/{query}?page={page_num}")
-        return page_session.evaluate(js)
+        items = page_session.evaluate(js)
+        if not items:
+            # An early read can come back empty before the results have rendered, which
+            # would look like the end of the results. Read once more, without navigating again.
+            page_session.page.wait_for_timeout(2000)
+            items = page_session.evaluate(js)
+        return items
 
     owns_pool = pool is None
     if pool is None:
@@ -1163,6 +1291,9 @@ def scrape(
             (optional) detail visit.
         delay: Seconds to wait between requests, per browser (each of the
             browsers described below waits this long between its own pages).
+            A slow Cloudflare challenge (10 s or more) or block makes the pause
+            grow for the whole call, up to 8 times as long, until pages load
+            cleanly again.
         max_results: Optional cap on how many listings to collect.
         verbose: If True, emit progress via the "ricardo_scraper" logger.
         headless: If True (default), run the browser with no window. Applies

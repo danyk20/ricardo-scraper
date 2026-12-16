@@ -78,7 +78,7 @@ def test_goto_navigates_and_waits_past_interstitial_title(monkeypatch):
         session = BrowserSession()
         session.goto("https://www.ricardo.ch/de/s/laptop", settle_ms=0)
 
-    fake_page.goto.assert_called_once_with("https://www.ricardo.ch/de/s/laptop", timeout=60000)
+    fake_page.goto.assert_called_once_with("https://www.ricardo.ch/de/s/laptop", wait_until="commit", timeout=60000)
     assert fake_page.title.call_count == 2
 
 

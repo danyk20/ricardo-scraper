@@ -52,21 +52,23 @@ def browser(monkeypatch, clock):
 # --- BrowserSession.goto() ------------------------------------------------------
 
 
-def test_a_challenge_that_clears_is_logged(browser, caplog):
+def test_a_challenge_that_clears_is_logged(browser, clock, caplog):
     caplog.set_level(logging.INFO, logger="ricardo_scraper")
+    start = clock.now
     flags = []
 
     def title():
         flags.append(browser.challenged)
-        return CHALLENGE if len(flags) < 3 else "Real page"
+        return CHALLENGE if clock.now < start + 4 else "Real page"
 
     browser.page.title.side_effect = title
 
     browser.goto(URL)
 
     assert f"Cloudflare challenge (HTTP 403) on {URL}" in caplog.text
-    assert "challenge cleared after 4s" in caplog.text
-    assert flags == [False, True, True]
+    # Declared once the interstitial outlasts settle_ms (2 s), then cleared by the first poll.
+    assert "challenge cleared after 2s" in caplog.text
+    assert flags[0] is False and flags[-1] is True
     assert browser.challenged is False
 
 
@@ -116,6 +118,157 @@ def test_the_deadline_cuts_a_challenge_short(browser, clock):
         browser.goto(URL)
     assert clock.now <= 1000 + 6
     assert browser.page.goto.call_args.kwargs["timeout"] == 5000  # the page load is capped too
+
+
+# --- BrowserSession.goto(): waiting for the HTML, and brief interstitials ----------------
+
+
+def test_a_clean_page_takes_no_fixed_wait(browser):
+    browser.page.title.return_value = "Real page"
+
+    browser.goto(URL)
+
+    browser.page.wait_for_timeout.assert_not_called()
+    browser.page.title.assert_called_once()
+    assert browser.challenges == 0
+
+
+def test_navigation_commits_then_waits_for_the_html_to_parse(browser):
+    browser.page.title.return_value = "Real page"
+
+    browser.goto(URL)
+
+    assert browser.page.goto.call_args.kwargs == {"wait_until": "commit", "timeout": 60000}
+    browser.page.wait_for_function.assert_called_once_with("document.readyState !== 'loading'", timeout=60000)
+
+
+def test_a_parse_wait_that_times_out_is_retried_like_a_load_timeout(browser):
+    browser.page.title.return_value = "Real page"
+    browser.page.wait_for_function.side_effect = [PlaywrightTimeoutError("Timeout 60000ms exceeded."), None]
+
+    browser.goto(URL, network_retry_ms=0)
+
+    assert browser.page.goto.call_count == 2
+
+
+def test_a_parse_wait_that_times_out_during_a_challenge_gives_up(browser):
+    browser.page.title.return_value = CHALLENGE
+    browser.page.wait_for_function.side_effect = [None, PlaywrightTimeoutError("Timeout exceeded")]
+
+    with pytest.raises(BlockedError):
+        browser.goto(URL)
+
+    assert browser.page.goto.call_count == 2
+
+
+def test_a_parse_wait_cut_short_by_a_challenge_goes_on_to_the_interstitial_check(browser, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+    browser.page.wait_for_function.side_effect = [
+        PlaywrightError("Execution context was destroyed, most likely because of a navigation"),
+        None,
+    ]
+    browser.page.title.side_effect = [CHALLENGE, "Real page"]
+
+    browser.goto(URL)
+
+    assert browser.page.goto.call_count == 1  # not a failure: no reload
+    assert browser.page.title.call_count == 2  # the interstitial was checked, and then cleared
+    assert browser.page.wait_for_function.call_count == 2  # and the HTML waited for again
+
+
+def test_a_brief_interstitial_is_not_logged_as_a_challenge(browser, clock, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+    start = clock.now
+    browser.page.title.side_effect = lambda: CHALLENGE if clock.now < start + 1 else "Real page"
+
+    browser.goto(URL)
+
+    assert "Cloudflare challenge" not in caplog.text
+    assert browser.challenges == 0
+    assert browser.challenged is False
+    # Re-checked every 250 ms, not after a fixed settle_ms.
+    assert [c.args[0] for c in browser.page.wait_for_timeout.call_args_list] == [250, 250, 250, 250]
+
+
+def test_the_html_is_waited_for_again_once_a_challenge_clears(browser, clock):
+    start = clock.now
+    parsed_at = []
+    browser.page.wait_for_function.side_effect = lambda *_args, **_kwargs: parsed_at.append(clock.now)
+    browser.page.title.side_effect = lambda: CHALLENGE if clock.now < start + 3 else "Real page"
+
+    browser.goto(URL)
+
+    assert parsed_at == [start, start + 4]  # after the commit, and again once the challenge cleared
+    assert browser.challenges == 1
+
+
+def test_a_reload_that_comes_back_clean_ends_the_challenge(browser, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+    # The first load stays on the challenge through its 10 polls; the reload is clean.
+    browser.page.title.side_effect = lambda: CHALLENGE if browser.page.goto.call_count < 2 else "Real page"
+
+    browser.goto(URL)
+
+    assert browser.page.goto.call_count == 2
+    assert "challenge cleared after 20s" in caplog.text
+    assert browser.challenges == 1
+
+
+def test_a_cleared_challenge_records_how_long_it_lasted(browser, clock):
+    start = clock.now
+    browser.page.title.side_effect = lambda: CHALLENGE if clock.now < start + 4 else "Real page"
+
+    browser.goto(URL)
+
+    assert browser.last_challenge_seconds == pytest.approx(2.0)  # declared after 2 s, cleared at 4 s
+
+
+def test_a_blocked_challenge_records_how_long_it_lasted(browser):
+    browser.page.title.return_value = CHALLENGE
+
+    with pytest.raises(BlockedError):
+        browser.goto(URL, challenge_timeout=60)
+
+    assert browser.last_challenge_seconds == pytest.approx(60.0, abs=0.01)
+
+
+def test_a_challenge_cut_short_by_the_deadline_records_how_long_it_lasted(browser, clock):
+    start = clock.now
+    browser.deadline = start + 5
+    browser.page.title.return_value = CHALLENGE
+
+    with pytest.raises(TimeLimitError):
+        browser.goto(URL)
+
+    assert browser.last_challenge_seconds == pytest.approx(clock.now - (start + 2))
+
+
+def test_the_challenge_duration_is_reset_on_each_navigation(browser, clock):
+    start = clock.now
+    browser.page.title.side_effect = lambda: CHALLENGE if clock.now < start + 4 else "Real page"
+    browser.goto(URL)
+    assert browser.last_challenge_seconds is not None
+
+    browser.goto(URL)  # clean this time
+
+    assert browser.last_challenge_seconds is None
+
+
+def test_the_wait_for_the_html_after_a_challenge_honours_the_deadline(browser, clock):
+    start = clock.now
+    browser.deadline = start + 3
+    browser.page.title.side_effect = lambda: CHALLENGE if clock.now < start + 3 else "Real page"
+
+    with pytest.raises(TimeLimitError):
+        browser.goto(URL)
+
+
+def test_the_brief_interstitial_check_honours_the_deadline(browser, clock):
+    browser.deadline = clock.now + 0.5
+    browser.page.title.return_value = CHALLENGE
+
+    with pytest.raises(TimeLimitError):
+        browser.goto(URL)
 
 
 # --- the pool --------------------------------------------------------------------

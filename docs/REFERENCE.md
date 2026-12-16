@@ -94,8 +94,12 @@ than left for a caller to discover:
   the challenge is still resolving after a navigation call returns, leaving
   the page on an interstitial state (observed titles: `"Loading..."`,
   `"Just a moment..."`, `"Ricardo Captcha"`). `BrowserSession.goto()`
-  retries through the first and polls the page title past any known
-  interstitial before treating a page as ready.
+  retries through the first. It returns once the HTML is parsed
+  (`document.readyState` is no longer `"loading"`), without waiting for the
+  full load event. An interstitial found then is re-checked every 250 ms for
+  up to `settle_ms` (2 s) before it counts as a challenge, so a brief
+  `"Loading..."` isn't logged as one. A challenge is polled every `settle_ms`
+  until it clears.
 - **A pinned, verified browser build.** camoufox's own installer
   (`camoufox fetch`) resolves "latest" using a version-support check that
   happens to skip every current browser release and fall back to a
@@ -115,6 +119,12 @@ score, and a cooldown reliably clears it.
 - **Challenges are logged:** a warning when one appears (with the HTTP
   status) and a line when it clears. While one browser is challenged, the
   others take no new pages.
+- **Then pace down.** A challenge that lasts 10 s or more, or a blocked page,
+  doubles the pause between pages for the whole run, up to 8 times the usual
+  pause (see `delay`). A quick challenge (cleared in under 10 s) doubles it
+  only every third time, so quick ones that pile up still count. After 10
+  clean pages in a row the pause halves again and quick challenges are
+  forgotten. Each change is logged.
 - **A block is an error.** A challenge that hasn't cleared after 60 s
   (`goto()`'s `challenge_timeout`) raises `BlockedError`, a subclass of
   `playwright.sync_api.Error`. On the first search page it reaches the
@@ -176,6 +186,12 @@ challenge warnings.
   time (see below).
 - **`delay` is per browser.** Each browser waits `delay` seconds between its
   own pages, so the combined request rate grows with `workers`. Raise `delay` to slow the whole run down.
+- **`delay` grows after challenges.** The pause between pages is
+  `max(delay, 1.5 s)` times a factor shared by all browsers. The factor starts
+  at 1 and doubles (up to 8) when a challenge lasts 10 s or more, when a page
+  is blocked, or on every third quick challenge. It halves after 10 clean pages
+  in a row. At factor 1 the pause is `delay` as before. A crashed browser's
+  page counts for neither. The pause never runs past the `timeout` deadline.
 - **Cost.** Each browser is a Firefox process, so memory use grows with
   `workers`. More simultaneous requests also mean more load on ricardo.ch
   and a higher chance of a Cloudflare block (see [Cloudflare](#cloudflare)).

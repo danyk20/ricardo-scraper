@@ -13,7 +13,7 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 
 import ricardo_scraper as scraper
-from ricardo_scraper import BASE_URL, _BrowserPool, scrape, search_listings, visit_all_listings
+from ricardo_scraper import BASE_URL, BlockedError, _BrowserPool, scrape, search_listings, visit_all_listings
 
 TIMEOUT = 5  # seconds; any wait that could block forever gets this
 CRASH = "Target page, context or browser has been closed"
@@ -294,6 +294,177 @@ def test_the_delay_applies_between_pages_of_one_browser(monkeypatch):
     assert all(1.0 < seconds <= 2.0 for seconds in slept)
 
 
+# --- adaptive slowdown after Cloudflare challenges ------------------------------------
+
+
+SLOW = 10.0  # seconds a challenge lasts to count as slow
+QUICK = 2.0  # seconds a challenge lasts when it clears quickly
+
+
+def _run_pages(monkeypatch, count, *, challenged=(), delay=2.0, deadline=None, raises=False, seconds=SLOW):
+    """Runs `count` pages on one browser. Each page whose number is in `challenged`
+    counts a Cloudflare challenge lasting `seconds` (ending in a BlockedError if
+    `raises`). Returns the pauses the pool slept between pages."""
+    monkeypatch.setattr(scraper, "DEFAULT_WORKERS", 1)
+    slept: list[float] = []
+    monkeypatch.setattr(scraper.time, "sleep", slept.append)
+    caller = _Session()
+    caller.challenges = 0
+
+    def fn(session, item):
+        if item in challenged:
+            session.challenges += 1
+            session.last_challenge_seconds = seconds
+            if raises:
+                raise BlockedError("blocked by Cloudflare: test")
+        return item
+
+    pool = _BrowserPool(caller, delay=delay, deadline=deadline)
+    try:
+        pool.map(fn, list(range(count)))
+    finally:
+        pool.close()
+    return slept
+
+
+def test_a_challenge_doubles_the_pause_between_pages(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+
+    slept = _run_pages(monkeypatch, 3, challenged={0}, delay=2.0)
+
+    assert len(slept) == 2
+    assert all(3.9 < seconds <= 4.0 for seconds in slept)  # max(2.0, 1.5) * 2
+    assert caplog.text.count("pausing longer between pages (x2)") == 1
+
+
+def test_a_blocked_page_brakes_even_when_its_challenge_was_quick(monkeypatch):
+    slept = _run_pages(monkeypatch, 2, challenged={0}, delay=2.0, raises=True, seconds=QUICK)
+    assert 3.9 < slept[0] <= 4.0
+
+
+def test_a_quick_challenge_does_not_brake(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+
+    slept = _run_pages(monkeypatch, 3, challenged={0}, delay=2.0, seconds=QUICK)
+
+    assert all(1.0 < seconds <= 2.0 for seconds in slept)  # the plain delay throughout
+    assert "pausing longer" not in caplog.text
+
+
+def test_a_challenge_just_under_the_slow_limit_does_not_brake(monkeypatch):
+    slept = _run_pages(monkeypatch, 2, challenged={0}, delay=2.0, seconds=SLOW - 0.1)
+    assert 1.0 < slept[0] <= 2.0
+
+
+def test_a_challenge_of_exactly_the_slow_limit_brakes(monkeypatch):
+    slept = _run_pages(monkeypatch, 2, challenged={0}, delay=2.0, seconds=SLOW)
+    assert 3.9 < slept[0] <= 4.0
+
+
+def test_every_third_quick_challenge_brakes(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+
+    slept = _run_pages(monkeypatch, 4, challenged={0, 1, 2}, delay=2.0, seconds=QUICK)
+
+    assert 1.0 < slept[0] <= 2.0 and 1.0 < slept[1] <= 2.0  # the first two don't brake
+    assert 3.9 < slept[2] <= 4.0  # the third does
+    assert caplog.text.count("pausing longer between pages (x2)") == 1
+
+
+def test_ten_clean_pages_forget_the_quick_challenges(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+
+    # One quick challenge, then ten clean pages, then two more: three in all, but no brake.
+    slept = _run_pages(monkeypatch, 13, challenged={0, 11, 12}, delay=2.0, seconds=QUICK)
+
+    assert all(1.0 < seconds <= 2.0 for seconds in slept)
+    assert "pausing longer" not in caplog.text
+
+
+def test_a_quick_challenge_restarts_the_clean_streak(monkeypatch):
+    # Quick challenges on pages 0, 9 and 19. Page 9 is not a clean page, so the
+    # clean streak restarts there: pages 10-18 are only nine clean pages, not
+    # enough to forget the quick challenges, so page 19 is the third and brakes.
+    # Had page 9 counted as clean, the streak would have forgotten them by page 11.
+    slept = _run_pages(monkeypatch, 21, challenged={0, 9, 19}, delay=2.0, seconds=QUICK)
+
+    assert all(1.0 < seconds <= 2.0 for seconds in slept[:-1])
+    assert 3.9 < slept[-1] <= 4.0
+
+
+def test_a_crashed_helper_page_is_neither_clean_nor_challenged(monkeypatch):
+    # White-box: a helper browser crashes on a page that had also counted a challenge.
+    pool = _BrowserPool(_Session(), delay=0)
+    pool._clean_pages = 5
+    pool._quick_challenges = 2
+    helper = _Session()
+    helper.challenges = 0
+
+    def crash(session, _item):
+        session.challenges += 1
+        session.last_challenge_seconds = SLOW
+        raise PlaywrightError(CRASH)
+
+    pool._queue.append((0, crash, "page"))
+    pool._pending = 1
+    pool._work(helper, helper=True)
+
+    assert pool._clean_pages == 5  # not a clean page
+    assert pool._quick_challenges == 2  # not a challenge either
+    assert pool._slowdown == 1
+
+
+def test_repeated_challenges_double_the_pause_up_to_eight_times_the_usual(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+
+    slept = _run_pages(monkeypatch, 6, challenged=set(range(6)), delay=2.0)
+
+    # x2 after the first page, x4 after the second, then capped at x8.
+    assert [round(seconds) for seconds in slept] == [4, 8, 16, 16, 16]
+    assert all(seconds <= 16.0 for seconds in slept)
+    assert "(x8)" in caplog.text and "(x16)" not in caplog.text
+    assert caplog.text.count("pausing longer between pages") == 3
+
+
+def test_ten_clean_pages_halve_the_pause_again(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="ricardo_scraper")
+
+    slept = _run_pages(monkeypatch, 12, challenged={0}, delay=2.0)
+
+    # Ten clean pages after the challenge bring the factor back to 1, so the pause
+    # before the twelfth page is the plain delay again.
+    assert len(slept) == 11
+    assert all(3.9 < seconds <= 4.0 for seconds in slept[:10])
+    assert 1.0 < slept[10] <= 2.0
+    assert "pausing less between pages (x1)" in caplog.text
+
+
+def test_with_no_delay_a_challenge_still_pauses(monkeypatch):
+    slept = _run_pages(monkeypatch, 2, challenged={0}, delay=0)
+    assert 2.9 < slept[0] <= 3.0  # max(0, 1.5) * 2
+
+
+def test_no_delay_and_no_challenge_means_no_pause(monkeypatch):
+    slept = _run_pages(monkeypatch, 3, delay=0)
+    assert slept == [0.0, 0.0]
+
+
+def test_the_pause_never_runs_past_the_deadline(monkeypatch):
+    deadline = scraper.time.monotonic() + 1.0
+
+    slept = _run_pages(monkeypatch, 2, challenged={0}, delay=2.0, deadline=deadline)
+
+    assert 0.9 < slept[0] <= 1.0  # the slowed-down pause (4 s) cut to the time left
+
+
+def test_the_plain_delay_is_capped_at_the_deadline_too(monkeypatch):
+    deadline = scraper.time.monotonic() + 1.0
+
+    slept = _run_pages(monkeypatch, 2, delay=2.0, deadline=deadline)
+
+    assert 0.9 < slept[0] <= 1.0
+
+
 # --- search_listings -----------------------------------------------------------
 
 
@@ -510,5 +681,6 @@ def test_search_does_not_mistake_a_blank_page_for_the_end_when_later_pages_have_
     listings = search_listings(BlankPage2(search_responses=responses), "laptop", verbose=False)
 
     assert [item["id"] for item in listings] == (["1", "2", "3"] if recovers else ["1", "3"])
-    assert len(blank_visits) == 2
+    # fetch_page reads a blank page twice; search_listings' own re-fetch reads it twice more.
+    assert len(blank_visits) == (2 if recovers else 4)
     assert ("search page 2 stayed empty" in caplog.text) is not recovers
