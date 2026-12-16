@@ -151,7 +151,8 @@ def test_visit_all_listings_keeps_a_listing_that_fails_to_load_with_an_error_and
     assert [item["id"] for item in visited] == ["1", "2"]
     assert visited[0] == {**broken, "error": "Page.goto: NS_ERROR_UNKNOWN_HOST"}
     assert "error" not in visited[1]
-    assert session.goto_log == [broken["url"], good["url"]]  # the run carried on
+    # The run carried on past the failure, and the failed listing got its one retry at the end.
+    assert session.goto_log == [broken["url"], good["url"], broken["url"]]
     assert "could not load https://www.ricardo.ch/de/a/broken-1/" in caplog.text
 
 

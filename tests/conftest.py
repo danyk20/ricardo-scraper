@@ -241,6 +241,14 @@ def fake_session_factory():
     return FakeBrowserSession
 
 
+@pytest.fixture(autouse=True)
+def single_browser_worker(monkeypatch):
+    """Run every test with one browser worker (the calling thread only), so the
+    existing tests stay sequential and deterministic. tests/test_parallel.py
+    overrides this to exercise the real pool."""
+    monkeypatch.setattr(scraper, "_worker_count", lambda: 1)
+
+
 @pytest.fixture
 def no_sleep(monkeypatch):
     """Make time.sleep a no-op so tests exercising delay loops run instantly."""

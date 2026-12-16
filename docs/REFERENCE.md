@@ -32,8 +32,8 @@ Two-phase scraping, mirroring AutoScout24's search-then-detail split:
    its embedded schema.org `Product` JSON-LD block (`<script
    id="pdp-json-ld">`, rendered server-side for SEO) for description,
    condition, seller, brand, category breadcrumbs, and full-resolution
-   images; and its `#__NEXT_DATA__` blob (Next.js's own server-rendered
-   props — a single JSON script tag, not the SEO data) for fields Ricardo
+   images; and its Next.js server-rendered props (the `__next_f` script
+   stream, or the Next.js props on older pages) for fields Ricardo
    doesn't put in the JSON-LD: the listing's location (city/zip), the
    seller's rating, structured delivery options, and questions & answers.
 
@@ -130,6 +130,40 @@ after a VPN reconnect, Wi-Fi switch or wake from sleep — observed live as
 - **Search phase.** A search page that still fails after the retries
   raises, as before — without the search there's nothing to return.
 
+### Browser workers
+
+`scrape()` runs one browser per CPU core (`os.cpu_count()`, or 1 if that is
+unknown). There is no parameter or flag for the count. The calling thread
+uses its own session, and each extra browser is a separate Firefox process
+on its own helper thread, opened and closed by the call. Playwright's sync
+API is bound to the thread that created it, so a browser is never shared
+between threads. A scrape with fewer pages or listings than cores starts
+fewer browsers.
+
+- **Search** fetches page 1 alone, then consecutive pages in waves of one
+  per browser, and processes them strictly in page order. Pages after the
+  first empty page, or after `max_results` is reached, are discarded.
+- **Detail** visits listings the same way and returns them in input order.
+- **Output is the same as a single-browser run:** same listings, same
+  content, same order. The one exception is a listing that fails the first
+  time (see below).
+- **`delay` is per browser.** Each browser waits `delay` seconds between its
+  own pages, so the combined request rate is roughly the core count times
+  higher than before. Raise `delay` to slow the whole run down.
+- **Cost.** Each browser is a Firefox process, so memory use grows with the
+  core count. More simultaneous requests also mean more load on ricardo.ch
+  and a higher chance of a Cloudflare block (see [Cloudflare](#cloudflare)).
+- **Retry.** After the first detail pass, every listing that failed to load
+  or had no product data gets one more try, run in the same pool. A listing
+  that still fails is kept with its `error` field, as above. A listing with
+  no product data on both tries is skipped.
+
+A helper browser that cannot start is skipped with a warning, and the run
+continues on the browsers that did start. A helper browser that crashes
+(its Playwright target has been closed) hands its item back to the queue,
+retires, and is not replaced. Errors other than browser errors stop the run
+and are raised.
+
 ## Locale
 
 Every function and the CLI accept a `locale` (default `"de"`), matching
@@ -154,7 +188,7 @@ def scrape(
     detail: bool = True,  # visit every listing individually for full fields (slower)
     price_from: float | None = None,  # CHF, inclusive, filtered client-side
     price_to: float | None = None,  # CHF, inclusive, filtered client-side
-    delay: float = 1.5,  # seconds between requests
+    delay: float = 1.5,  # seconds between requests, per browser (see Browser workers)
     max_results: int | None = None,  # optional cap on listings collected
     verbose: bool = True,  # emit progress via the "ricardo_scraper" logger
     headless: bool = True,  # no window at all by default -- see Cloudflare section
@@ -198,6 +232,12 @@ with BrowserSession() as session:
 # session closes here; a scrape() call that creates its own session (the
 # common case, when session=None) closes it automatically instead.
 ```
+
+The session you pass in is used by the calling thread only. The helper
+browsers a scrape opens for itself are never your session, and they are
+closed when the call returns, so your session is never shared between
+threads. A session's `headless` attribute tells the helper browsers
+whether to run headless.
 
 ## `ScrapeResult` — the return value
 
@@ -268,7 +308,7 @@ loaded even after retries keeps the summary shape above plus:
 Check `item.get("error")` before using a detail-mode record's other fields.
 
 Location/seller-rating/delivery/Q&A come from a different source than the
-rest of the detail shape (the page's `#__NEXT_DATA__` blob, not the JSON-LD
+rest of the detail shape (the page's Next.js props, not the JSON-LD
 block — see [How it works](#how-it-works)) and degrade independently: a
 listing missing this data (e.g. a genuinely different page shape) still
 gets included with these fields left at their defaults (`null`/`[]`) rather
@@ -309,6 +349,11 @@ browser), gated at 100% coverage of `ricardo_scraper.py`
 (`--cov-fail-under=95` in `pyproject.toml`; the one line excluded via
 `# pragma: no cover` is the `if __name__ == "__main__":` guard itself,
 exercised for real by the e2e suite's CLI subprocess tests instead).
+The browser pool (see [Browser workers](#browser-workers)) is tested in
+`tests/test_parallel.py` with real threads and fake browsers: the unit
+suite runs one browser by default (`tests/conftest.py`), and that file
+overrides it to four. Every wait there has a timeout, so a bug fails a test
+rather than hanging it.
 
 E2E tests make real calls against ricardo.ch through a real camoufox
 browser. A small `max_results` (rather than a small-inventory query, the

@@ -19,8 +19,8 @@ which passes the challenge like a normal browser, then parses two things
 out of each listing's own page: its embedded schema.org `Product` JSON-LD
 block (`<script id="pdp-json-ld">`, rendered server-side for SEO) for
 title, description, price, condition, seller, brand, category breadcrumbs,
-images; and its `#__NEXT_DATA__` blob (Next.js's own server-rendered props,
-a single JSON script tag) for fields Ricardo doesn't put in the SEO data:
+images; and its Next.js server-rendered props (the `__next_f` script stream,
+or `#__NEXT_DATA__` on older pages) for fields Ricardo doesn't put in the SEO data:
 location (city/zip), seller rating, structured delivery options, and
 questions & answers.
 
@@ -32,8 +32,8 @@ Two-phase scraping, mirroring AutoScout24's search-then-detail split:
    de-duplicated by id (Ricardo can pin a "boosted" listing to the first
    slot of every page).
 2. Detail (`visit_all_listings()`, the `detail=True` default): visits each
-   listing's own page and parses its `pdp-json-ld` block and `#__NEXT_DATA__`
-   blob (see `extract_product_jsonld()`/`extract_next_data()`) for the full
+   listing's own page and parses its `pdp-json-ld` block and Next.js
+   props (see `extract_product_jsonld()`/`extract_next_data()`) for the full
    record. `detail=False` / `--no-detail` skips this and keeps only the
    fast summary fields.
 
@@ -47,6 +47,14 @@ summary (before the expensive detail visit, where possible); category is
 matched against the JSON-LD category breadcrumbs, which only exist once a
 listing has been visited in detail -- passing `category` together with
 `detail=False` raises `ValueError` since there is nothing to filter against.
+
+Browsers: a scrape runs one Firefox per CPU core (`os.cpu_count()`), each
+with its own `BrowserSession`, so it uses more memory and puts more load on
+ricardo.ch than a single browser would. The per-browser `delay` keeps each
+browser polite, but the combined request rate is higher, and a higher rate
+makes a Cloudflare block more likely. Apart from the retry of listings that
+fail on their first try, output is identical, in the same order, to a
+one-browser run.
 
 This module can be used two ways:
 
@@ -74,10 +82,14 @@ import argparse
 import csv
 import json
 import logging
+import math
+import os
 import re
 import sys
+import threading
 import time
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -158,6 +170,7 @@ class BrowserSession:
 
     def __init__(self, headless: bool = True):
         ensure_pinned_browser()
+        self.headless = headless
         self._camoufox = Camoufox(headless=headless, humanize=True)
         browser = self._camoufox.__enter__()
         self.page = browser.new_page()
@@ -262,6 +275,145 @@ class BrowserSession:
         self.close()
 
 
+def _worker_count() -> int:
+    """Browsers to run at once: one per CPU core (see the module docstring)."""
+    return os.cpu_count() or 1
+
+
+def _unwrap(outcome: Any) -> Any:
+    """Re-raise a PlaywrightError that a pool worker returned as an outcome."""
+    if isinstance(outcome, PlaywrightError):
+        raise outcome
+    return outcome
+
+
+class _BrowserPool:
+    """Runs one function over many items on several browsers at once.
+
+    The calling thread uses its own `session`; up to `workers - 1` helper
+    threads each open their own BrowserSession (Playwright's sync API is bound
+    to the thread that created it, so a session is never shared between
+    threads). Helpers are kept between map() calls, so a scrape reuses the
+    same browsers for search and detail, and close() shuts them down. The
+    caller's session is never closed here.
+
+    Each worker waits `delay` seconds after its own last page before it takes
+    another, so the delay applies per browser.
+    """
+
+    def __init__(self, session: BrowserSession, *, delay: float) -> None:
+        self.workers = _worker_count()
+        self._session = session
+        self._delay = delay
+        # Helpers match the caller's browser (headed or headless).
+        self._headless: bool = getattr(session, "headless", True)
+        self._cond = threading.Condition()
+        self._queue: deque[tuple[int, Callable[[Any, Any], Any], Any]] = deque()  # (index, fn, item)
+        self._pending = 0  # queued + in progress
+        self._outcomes: dict[int, Any] = {}
+        self._on_done: Callable[[int], None] | None = None
+        self._fatal: BaseException | None = None
+        self._stopping = False
+        self._threads: list[threading.Thread] = []
+        self._local = threading.local()  # .last: when this thread last finished a page
+
+    def map(
+        self,
+        fn: Callable[[Any, Any], Any],
+        items: list[Any],
+        on_done: Callable[[int], None] | None = None,
+    ) -> list[Any]:
+        """Call fn(session, item) for each item and return the outcomes in input order.
+
+        A PlaywrightError raised by fn becomes that item's outcome; the caller
+        decides what to do with it. Any other exception stops the run and is
+        raised from here. on_done(n) is called after each item, with n items done.
+        """
+        with self._cond:
+            self._on_done = on_done
+            self._outcomes = {}
+            self._fatal = None
+            self._queue.extend((i, fn, item) for i, item in enumerate(items))
+            self._pending = len(items)
+            self._cond.notify_all()
+        while len(self._threads) < min(self.workers, len(items)) - 1:
+            thread = threading.Thread(target=self._helper, daemon=True)
+            self._threads.append(thread)
+            thread.start()
+        self._work(self._session, helper=False)
+        if self._fatal is not None:
+            raise self._fatal
+        return [self._outcomes[i] for i in range(len(items))]
+
+    def _helper(self) -> None:
+        try:
+            session = BrowserSession(headless=self._headless)
+        except Exception as exc:
+            logger.warning("  could not start an extra browser (%s) -- continuing with fewer", _short_error(exc))
+            return
+        try:
+            self._work(session, helper=True)
+        finally:
+            try:
+                session.close()
+            except Exception as exc:
+                logger.warning("  could not close an extra browser cleanly (%s)", _short_error(exc))
+
+    def _work(self, session: BrowserSession, *, helper: bool) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: bool(self._queue) or self._stopping or (not helper and self._pending == 0))
+                if self._stopping or not self._queue:
+                    return
+            # Wait BEFORE claiming, so a sleeping worker never holds a page.
+            last = getattr(self._local, "last", None)
+            if last is not None:
+                time.sleep(max(0.0, self._delay - (time.monotonic() - last)))
+            with self._cond:
+                if self._stopping or not self._queue:
+                    continue
+                index, fn, item = self._queue.popleft()
+            try:
+                outcome = fn(session, item)
+            except PlaywrightError as exc:
+                if helper and "has been closed" in str(exc):
+                    # Crashed browser: hand the item back and retire, or this worker
+                    # would fail its way through the whole queue. Once a fatal error
+                    # has been recorded nothing is re-queued, so the item is dropped.
+                    with self._cond:
+                        if self._fatal is None:
+                            self._queue.appendleft((index, fn, item))
+                        else:
+                            self._pending -= 1
+                        self._cond.notify_all()
+                    logger.warning("  an extra browser crashed (%s) -- retiring it", _short_error(exc))
+                    return
+                outcome = exc
+            except Exception as exc:
+                with self._cond:
+                    self._fatal = exc
+                    self._pending -= len(self._queue) + 1
+                    self._queue.clear()
+                    self._cond.notify_all()
+                continue
+            self._local.last = time.monotonic()
+            with self._cond:
+                self._outcomes[index] = outcome
+                self._pending -= 1
+                if self._on_done is not None:
+                    self._on_done(len(self._outcomes))
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        """Stop the helper threads; each closes its own browser after its current item.
+        The calling thread's session is left open."""
+        with self._cond:
+            self._stopping = True
+            self._cond.notify_all()
+        for thread in self._threads:
+            thread.join()
+
+
 def search_listings(
     session: BrowserSession,
     query: str,
@@ -269,6 +421,7 @@ def search_listings(
     delay: float = 1.5,
     verbose: bool = True,
     max_results: int | None = None,
+    pool: _BrowserPool | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch every listing summary for a free-text query, deduplicated by id.
 
@@ -276,43 +429,84 @@ def search_listings(
     page, which would otherwise make it reappear across pages; de-duplicating
     by id as we paginate handles this automatically.
 
+    Page 1 is fetched alone; later pages are fetched in waves of consecutive
+    pages, one per browser worker, and processed strictly in page order, so
+    the result is the same as fetching one page at a time. Pages past the
+    first empty page (or past `max_results`) are discarded. `pool` is an
+    existing pool to reuse (scrape() passes one); otherwise a pool is created
+    for this call and closed before it returns.
+
     Each returned summary has: id, title, url (full ad URL), price (the
     buy-now/fixed price, a float, or None if a listing has no numeric price
     rendered), image (thumbnail URL).
     """
     js = SEARCH_SUMMARY_JS.replace("LOCALE", json.dumps(locale))
+
+    def fetch_page(page_session: BrowserSession, page_num: int) -> Any:
+        page_session.goto(f"{BASE_URL}/{locale}/s/{query}?page={page_num}")
+        return page_session.evaluate(js)
+
+    owns_pool = pool is None
+    if pool is None:
+        pool = _BrowserPool(session, delay=delay)
     seen_ids: set[str] = set()
     listings: list[dict[str, Any]] = []
-    page_num = 1
 
-    while max_results is None or len(listings) < max_results:
-        url = f"{BASE_URL}/{locale}/s/{query}?page={page_num}"
-        session.goto(url)
-        items = session.evaluate(js)
-        if not items:
-            break
+    def is_full() -> bool:
+        return max_results is not None and len(listings) >= max_results
 
-        new_count = 0
-        for item in items:
-            if not item.get("id") or item["id"] in seen_ids:
-                continue
-            seen_ids.add(item["id"])
-            item["url"] = f"{BASE_URL}{item['url']}"
-            listings.append(item)
-            new_count += 1
+    page_num, wave, per_page = 1, 1, 0
+    try:
+        while not is_full():
+            pages = list(range(page_num, page_num + wave))
+            reached_end = False
+            outcomes = pool.map(fetch_page, pages)
+            for i, number in enumerate(pages):
+                items = _unwrap(outcomes[i])
+                if not items and any(isinstance(later, list) and later for later in outcomes[i + 1 :]):
+                    # Blank, yet a later page has results: it didn't load properly, so
+                    # it isn't the end of the results. Fetch it once more.
+                    items = _unwrap(pool.map(fetch_page, [number])[0])
+                    if not items:
+                        logger.warning("  search page %d stayed empty -- skipping it", number)
+                        continue
+                if not items:
+                    reached_end = True
+                    break
 
-        if verbose:
-            logger.info(
-                "  page %d: %d listings (%d new, %d total so far)",
-                page_num,
-                len(items),
-                new_count,
-                len(listings),
-            )
+                new_count = 0
+                for item in items:
+                    if not item.get("id") or item["id"] in seen_ids:
+                        continue
+                    seen_ids.add(item["id"])
+                    item["url"] = f"{BASE_URL}{item['url']}"
+                    listings.append(item)
+                    new_count += 1
+                if number == 1:
+                    per_page = new_count
 
-        page_num += 1
-        if max_results is None or len(listings) < max_results:
-            time.sleep(delay)
+                if verbose:
+                    logger.info(
+                        "  page %d: %d listings (%d new, %d total so far)",
+                        number,
+                        len(items),
+                        new_count,
+                        len(listings),
+                    )
+                if is_full():
+                    break
+            if reached_end:
+                break
+
+            page_num += wave
+            if max_results is None or not per_page:
+                wave = pool.workers
+            else:
+                # Enough pages to fill max_results at the rate page 1 is producing new listings.
+                wave = max(1, min(pool.workers, math.ceil((max_results - len(listings)) / per_page)))
+    finally:
+        if owns_pool:
+            pool.close()
 
     return listings[:max_results] if max_results is not None else listings
 
@@ -351,20 +545,94 @@ def extract_product_jsonld(session: BrowserSession, **kwargs: Any) -> dict[str, 
     return None
 
 
+# Returns the page's server-rendered props as text: the legacy #__NEXT_DATA__
+# JSON if present, else the React "flight" stream that Next.js's App Router
+# delivers as a series of self.__next_f.push([1, "..."]) scripts, joined.
+# null until the listing's article data is there, so the caller can retry.
+PAGE_DATA_JS = r"""
+() => {
+  const legacy = document.getElementById('__NEXT_DATA__');
+  if (legacy) return legacy.textContent;
+  const chunks = [];
+  for (const script of document.scripts) {
+    const match = script.textContent.match(/^\s*self\.__next_f\.push\((.*)\)\s*;?\s*$/s);
+    if (!match) continue;
+    try {
+      const chunk = JSON.parse(match[1]);
+      if (chunk[0] === 1) chunks.push(chunk[1]);
+    } catch (e) { /* not a data chunk */ }
+  }
+  const stream = chunks.join('');
+  return stream.includes('{"article":{') ? stream : null;
+}
+"""
+
+
+def _resolve_flight_value(value: Any, stream: str, article: dict[str, Any]) -> Any:
+    """Turn React flight encodings inside a decoded value back into plain data:
+    "$undefined" -> None, "$$x" -> "$x", "$D<date>" -> the date string, "$37" ->
+    the text row with that id, "$a:...:props:article:<path>" -> that part of
+    the article. An unknown reference is left as it is."""
+    if isinstance(value, dict):
+        return {k: _resolve_flight_value(v, stream, article) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_flight_value(v, stream, article) for v in value]
+    if not isinstance(value, str) or not value.startswith("$"):
+        return value
+    if value == "$undefined":
+        return None
+    if value.startswith("$$"):
+        return value[1:]
+    if re.match(r"\$D\d{4}-", value):
+        return value[2:]
+    if re.fullmatch(r"\$[0-9a-f]+", value):
+        # Text row: <id>:T<length in UTF-8 bytes, hex>,<text>
+        row = re.search(rf"(?<![0-9a-f]){value[1:]}:T([0-9a-f]+),", stream)
+        if row:
+            # A character is at least one byte, so this slice always holds the whole text.
+            length = int(row.group(1), 16)
+            return stream[row.end() : row.end() + length].encode()[:length].decode(errors="ignore")
+        return value
+    path = re.fullmatch(r"\$[0-9a-f]+:(?:.+:)?props:article:(.+)", value)
+    if path:
+        target: Any = article
+        try:
+            for key in path.group(1).split(":"):
+                target = target[int(key)] if isinstance(target, list) else target[key]
+        except (KeyError, IndexError, ValueError, TypeError):
+            return value
+        return target
+    return value
+
+
+def _parse_flight_stream(stream: str) -> dict[str, Any] | None:
+    """Find the listing component's props ({"article": ..., "dehydratedState":
+    ...}) in a flight stream and return them in #__NEXT_DATA__'s shape."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'\{"article":\{', stream):
+        try:
+            props, _ = decoder.raw_decode(stream, match.start())
+        except json.JSONDecodeError:
+            continue
+        return {"props": {"pageProps": _resolve_flight_value(props, stream, props["article"])}}
+    return None
+
+
 def extract_next_data(session: BrowserSession, **kwargs: Any) -> dict[str, Any] | None:
-    """Pull and parse the current detail page's `#__NEXT_DATA__` blob --
-    Next.js's own server-rendered props, which (unlike the JSON-LD block)
-    carries fields ricardo.ch doesn't put in the SEO data: the listing's
-    location, the seller's rating, structured delivery options, and
-    questions & answers. Returns the parsed top-level object, or None if
-    it's missing/unparseable (e.g. a genuinely different page shape)."""
-    raw = _evaluate_with_retry(session, "document.getElementById('__NEXT_DATA__')?.textContent || null", **kwargs)
+    """Pull and parse the current detail page's server-rendered Next.js props,
+    which (unlike the JSON-LD block) carry fields ricardo.ch doesn't put in the
+    SEO data: the listing's location, the seller's rating, structured delivery
+    options, and questions & answers. Reads the `__next_f` stream ricardo.ch
+    uses since late 2026, or the older `#__NEXT_DATA__` blob if a page still
+    has one; both are returned in the `#__NEXT_DATA__` shape. Returns None if
+    neither is there or parseable (e.g. a genuinely different page shape)."""
+    raw = _evaluate_with_retry(session, PAGE_DATA_JS, **kwargs)
     if not raw:
         return None
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
-        return None
+        return _parse_flight_stream(raw)
 
 
 _ARTICLE_MAPPED_KEYS = {"offer", "seller", "deliveryOptions", "attributes"}
@@ -376,7 +644,7 @@ _ARTICLE_INTERNAL_KEYS = {"moneyGuardMaxPrice", "isAuctionMGEligible", "feedback
 
 def _extract_extra_fields(next_data: dict[str, Any] | None) -> dict[str, Any]:
     """Pulls location/seller-rating/delivery/Q&A/attributes out of a parsed
-    #__NEXT_DATA__ blob (see extract_next_data()). Any other article field
+    page-props object (see extract_next_data()). Any other article field
     not already mapped by name is passed through generically (prefixed
     `article_`) so new fields Ricardo adds don't get silently dropped.
     Degrades to empty/None values rather than raising if any part of the
@@ -480,54 +748,85 @@ def _listing_from_product(product: dict[str, Any], url: str, extra: dict[str, An
     }
 
 
+def _visit_listing(session: BrowserSession, item: dict[str, Any]) -> dict[str, Any] | None:
+    """Visit one listing's page and build its full record, or return None when the
+    page has no product data. A PlaywrightError (the page could not be loaded)
+    propagates to the caller."""
+    session.goto(item["url"])
+    product = extract_product_jsonld(session)
+    if product is None:
+        return None
+    next_data = extract_next_data(session)
+    if next_data is None:
+        logger.warning("  no location/seller/delivery data found for %s -- those fields are left empty", item["url"])
+    return _listing_from_product(product, item["url"], _extract_extra_fields(next_data))
+
+
 def visit_all_listings(
     session: BrowserSession,
     listings: list[dict[str, Any]],
     delay: float = 1.5,
     verbose: bool = True,
+    pool: _BrowserPool | None = None,
 ) -> list[dict[str, Any]]:
-    """Visit each listing's own page one by one and replace its summary
-    record with the full record: the JSON-LD-derived fields (title,
-    description, price, condition, seller, brand, categories, images) plus
-    location, seller rating, delivery options, and questions & answers
-    pulled from the same page's `#__NEXT_DATA__` blob (see
-    extract_next_data()) -- no extra navigation needed for the latter.
+    """Visit each listing's own page and replace its summary record with the
+    full record: the JSON-LD-derived fields (title, description, price,
+    condition, seller, brand, categories, images) plus location, seller
+    rating, delivery options, and questions & answers pulled from the same
+    page's Next.js props (see extract_next_data()) -- no extra
+    navigation needed for the latter.
+
+    Listings are visited by a pool of browser workers (one per CPU core by
+    default) and returned in input order. `pool` is an existing pool to
+    reuse; otherwise one is created for this call and closed before it returns.
 
     A listing whose detail page doesn't yield a parseable JSON-LD block
     (rare in testing, but not impossible -- e.g. a listing that ended
     between the search and detail phase) is skipped with a warning rather
     than included with inconsistent fields. A missing/unparseable
-    `#__NEXT_DATA__` blob is not fatal -- the listing is still included,
+    Next.js props block is not fatal -- the listing is still included,
     just with the location/rating/delivery/Q&A fields left as their
     defaults (None/empty), since that data is supplementary to the core
     JSON-LD record.
 
     A listing whose page can't be loaded at all -- a browser error that
     BrowserSession.goto()'s own network retries didn't get past -- doesn't
-    abort the run: it's kept as its search-summary record plus an `error`
-    field holding the reason (e.g. "Page.goto: NS_ERROR_UNKNOWN_HOST"), and
-    the next listing is tried.
+    abort the run. After the first pass, each such listing (and each one
+    with no product data) gets one more try; a listing that still can't be
+    loaded is kept as its search-summary record plus an `error` field
+    holding the reason (e.g. "Page.goto: NS_ERROR_UNKNOWN_HOST").
     """
-    visited = []
     total = len(listings)
-    for i, item in enumerate(listings, 1):
-        try:
-            session.goto(item["url"])
-            product = extract_product_jsonld(session)
-            next_data = extract_next_data(session) if product is not None else None
-        except PlaywrightError as exc:
-            error = _short_error(exc)
+
+    def progress(done: int) -> None:
+        if verbose and (done % 10 == 0 or done == total):
+            logger.info("  visited %d/%d listings", done, total)
+
+    owns_pool = pool is None
+    if pool is None:
+        pool = _BrowserPool(session, delay=delay)
+    try:
+        outcomes = pool.map(_visit_listing, listings, on_done=progress)
+        retry = [i for i, outcome in enumerate(outcomes) if outcome is None or isinstance(outcome, PlaywrightError)]
+        if retry:
+            if verbose:
+                logger.info("  retrying %d listing(s) that failed to load or had no product data", len(retry))
+            for i, outcome in zip(retry, pool.map(_visit_listing, [listings[i] for i in retry]), strict=True):
+                outcomes[i] = outcome
+    finally:
+        if owns_pool:
+            pool.close()
+
+    visited = []
+    for item, outcome in zip(listings, outcomes, strict=True):
+        if isinstance(outcome, PlaywrightError):
+            error = _short_error(outcome)
             logger.warning("  could not load %s (%s) -- keeping it with an 'error' field", item["url"], error)
             visited.append({**item, "error": error})
+        elif outcome is None:
+            logger.warning("  no product data found for %s -- skipping", item["url"])
         else:
-            if product is None:
-                logger.warning("  no product data found for %s -- skipping", item["url"])
-            else:
-                visited.append(_listing_from_product(product, item["url"], _extract_extra_fields(next_data)))
-        if verbose and (i % 10 == 0 or i == total):
-            logger.info("  visited %d/%d listings", i, total)
-        if i < total:
-            time.sleep(delay)
+            visited.append(outcome)
     return visited
 
 
@@ -699,13 +998,20 @@ def scrape(
         price_from/price_to: Optional price range in CHF (inclusive).
             Applied client-side against the search summary, before the
             (optional) detail visit.
-        delay: Seconds to wait between requests.
+        delay: Seconds to wait between requests, per browser (each of the
+            browsers described below waits this long between its own pages).
         max_results: Optional cap on how many listings to collect.
         verbose: If True, emit progress via the "ricardo_scraper" logger.
-        headless: If True (default), run the browser with no window.
+        headless: If True (default), run the browser with no window. Applies
+            to the browsers this call creates; a session you pass in keeps
+            its own setting.
         session: Optional BrowserSession to reuse (e.g. across repeated
             calls). A new one is created -- and closed at the end of this
-            call -- if not given.
+            call -- if not given. Search and detail work run on one browser
+            per CPU core (os.cpu_count()): this session plus helper browsers
+            that this call opens and closes itself. Results are the same as
+            a single-browser run, in the same order, apart from the retry of
+            listings that fail on their first try.
 
     Returns:
         A ScrapeResult with `.listings` (raw per-listing records) and
@@ -722,10 +1028,13 @@ def scrape(
 
     owns_session = session is None
     session = session or BrowserSession(headless=headless)
+    pool = _BrowserPool(session, delay=delay)
     try:
         if verbose:
             logger.info("Searching ricardo.ch/%s for %r ...", locale, query)
-        listings = search_listings(session, query, locale=locale, delay=delay, verbose=verbose, max_results=max_results)
+        listings = search_listings(
+            session, query, locale=locale, delay=delay, verbose=verbose, max_results=max_results, pool=pool
+        )
         total_elements = len(listings)
 
         if price_from is not None or price_to is not None:
@@ -743,7 +1052,7 @@ def scrape(
         if detail:
             if verbose:
                 logger.info("Visiting each of %d listings for full details ...", len(listings))
-            listings = visit_all_listings(session, listings, delay=delay, verbose=verbose)
+            listings = visit_all_listings(session, listings, delay=delay, verbose=verbose, pool=pool)
             failed = sum(1 for item in listings if item.get("error"))
             if failed:
                 logger.warning("  %d/%d listings could not be loaded -- see their 'error' field", failed, len(listings))
@@ -760,8 +1069,11 @@ def scrape(
                 if verbose:
                     logger.info("  category filter: %d/%d listings kept", len(listings), before)
     finally:
-        if owns_session:
-            session.close()
+        try:
+            pool.close()
+        finally:
+            if owns_session:
+                session.close()
 
     rows = [flatten_listing(item) for item in listings]
     rows.sort(key=lambda r: (r.get("price") in (None, ""), r.get("price")))
